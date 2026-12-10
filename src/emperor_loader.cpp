@@ -528,9 +528,11 @@ int CmdStatus(DWORD pid) {
                 static_cast<unsigned long long>(st.flank_waypoints_set),
                 static_cast<unsigned long long>(st.anti_statue_moves),
                 static_cast<unsigned long long>(st.open_evade_bursts));
-    std::printf("  Tactics : escorts=%llu medic_rescues=%llu death_alerts=%llu retreats=%llu unstucks=%llu\n",
+    std::printf("  Tactics : escorts=%llu medic_rescues=%llu rescue_smokes=%llu rescue_guards=%llu death_alerts=%llu retreats=%llu unstucks=%llu\n",
                 static_cast<unsigned long long>(st.escort_assignments),
                 static_cast<unsigned long long>(st.medic_human_rescues),
+                static_cast<unsigned long long>(st.human_rescue_smokes),
+                static_cast<unsigned long long>(st.human_rescue_guards),
                 static_cast<unsigned long long>(st.death_alerts_sent),
                 static_cast<unsigned long long>(st.lowhp_retreats),
                 static_cast<unsigned long long>(st.unstuck_nudges));
@@ -604,7 +606,7 @@ int CmdRollback(DWORD pid) {
 }
 
 void PrintUsage() {
-    std::printf("BF1-Emperor-AI Loader v1.0.2 (ABI v%u)\n", EMP_VERSION);
+    std::printf("BF1-Emperor-AI Loader v1.0.3 (ABI v%u)\n", EMP_VERSION);
     std::printf("Usage: EmperorAILoader <command> [--pid <PID>] [args]\n");
     std::printf("  inject   [--pid <PID>] [--enable 0|1]  Inject DLL & install 3 hooks (idempotent)\n");
     std::printf("  status   [--pid <PID>]                 Show live AI telemetry & counters\n");
@@ -629,7 +631,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (cmd == "version" || cmd == "--version") {
-        std::printf("BF1-Emperor-AI v1.0.2 (ABI v%u, 3 hooks: E1@0x0E5235 E2@0x0BB3FF E3@0x133FDE)\n", EMP_VERSION);
+        std::printf("BF1-Emperor-AI v1.0.3 (ABI v%u, 3 hooks: E1@0x0E5235 E2@0x0BB3FF E3@0x133FDE)\n", EMP_VERSION);
         return 0;
     }
     if (cmd == "dump-tramps") {

@@ -4,7 +4,7 @@
 #include <windows.h>
 
 #define EMP_MAGIC   0x454D5031u // 'EMP1'
-#define EMP_VERSION 2u
+#define EMP_VERSION 3u
 #define EMP_MAX_BOTS 254u
 
 enum EmpOrderMode : int32_t {
@@ -36,7 +36,9 @@ struct alignas(8) EmperorAISharedState {
     uint64_t lowhp_retreats;        // +0x70 low-HP cover/medic retreats
     uint64_t anti_statue_moves;     // +0x78 Emp_OnFinalBotMove motionless breaks across all 254 bots
     uint64_t open_evade_bursts;     // +0x80 under-fire open-ground evasive sprint-zigzag & cover-dash triggers
+    uint64_t human_rescue_smokes;   // +0x88 verified Smoke Grenades triggered to cover downed human
+    uint64_t human_rescue_guards;   // +0x90 protective cordon / threat-clear assignments during human ManDown
 };
 
-static_assert(sizeof(EmperorAISharedState) == 0x88, "ABI size mismatch for EmperorAISharedState");
+static_assert(sizeof(EmperorAISharedState) == 0x98, "ABI size mismatch for EmperorAISharedState");
 static_assert(offsetof(EmperorAISharedState, active_calls) == 0x20, "ABI offset mismatch");
