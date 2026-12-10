@@ -1,0 +1,18 @@
+# Build outputs & release archives (shipped via GitHub Releases, not tracked in git)
+bin/
+dist/
+*.dll
+*.exe
+*.old
+*.zip
+
+# Runtime state & logs
+emperor_state_*.json
+emperor_ai.log
+*.log
+
+# Misc
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

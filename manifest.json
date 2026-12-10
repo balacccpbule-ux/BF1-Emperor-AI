@@ -1,0 +1,36 @@
+{
+  "name": "BF1-Emperor-AI",
+  "displayName": "BF1 Emperor AI (战地 1 帝皇战术 AI 增强模组)",
+  "version": "1.0.0",
+  "abiVersion": 2,
+  "targetBinary": "bf1bot.dll",
+  "expectedBf1BotDllSha256": "4516018D57128B9F563F332DD0148BAFB064581558170DB6907C097C8C10285E",
+  "hooks": [
+    {
+      "id": "E1",
+      "name": "Emp_ScoreGoal",
+      "rva": "0x0E5235",
+      "size": 8,
+      "rdataSlot": "0x28BC80"
+    },
+    {
+      "id": "E2",
+      "name": "Emp_OnCombatMoveOverflow",
+      "rva": "0x0BB3FF",
+      "size": 16,
+      "rdataSlot": "0x28BC88"
+    },
+    {
+      "id": "E3",
+      "name": "Emp_OnFinalBotMove",
+      "rva": "0x133FDE",
+      "size": 10,
+      "rdataSlot": "0x28BC90"
+    }
+  ],
+  "hotkeys": {
+    "F9": "FOLLOW_HUMAN (escort=10)",
+    "F10": "ALL_OUT_CHARGE (escort=3)",
+    "F11": "AUTO (escort=4)"
+  }
+}

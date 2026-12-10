@@ -1,0 +1,102 @@
+# BF1-Emperor-AI — 战地 1 离线人机「帝皇战术 AI」独立增强模组
+
+[![Release](https://img.shields.io/github/v/release/balacccpbule-ux/BF1-Emperor-AI)](https://github.com/balacccpbule-ux/BF1-Emperor-AI/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+> **Native x64 C++ tactical AI director & 254-bot combat movement engine for Battlefield 1 Offline (`BF1BOT` / `BF1Bot-AI-Enhanced`).**  
+> 专为《战地 1》离线人机对战打造的**原生 x64 C++ 独立战术 AI 大脑**，以 3 个零冲突热可逆 Hook 叠加运行于 `bf1bot.dll` 与 `icarusky1/BF1Bot-AI-Enhanced` 之上，无需修改游戏本体文件、无需 Python 环境，双击即可挂载或随时热卸载。
+
+---
+
+## 核心改进特性
+
+1. **彻底突破 `MAX_BOTS=79` 限制，覆盖全部 `0..253` 名 AI**
+   - 补齐 80~254 人大局（如 50v50 / 100 人行动与征服）中 `bot_idx >= 79` 的 AI 战斗机动、战术决策与防发呆逻辑。
+2. **突破/行动模式「铁壁防守 + 动态增援」**
+   - 动态监测全图最多 32 个目标点威胁度（占领进度、丢点状态、35m 内敌军数量），当一点遇袭时自动从安静点位抽调 `70%~80%` 防守兵力驰援热点（保留 `20%~30%` 留守防偷点，3 秒切换冷却防抖动）。
+   - **原生掩体与反斜面保护**：防守方进入旗区 `22m` 内不再强制覆写 `target_pos`，完全交由 NavMesh 与 `bf1_ai_brain` 寻找战壕/岩石/蹲伏架枪点；远距离回防或平地受击撤离时拉向旗点反斜面内侧，绝不把防守 AI 推上崖边排队当靶子。
+3. **进攻方三路缓存绕侧 + 占点势头加速**
+   - 距离旗点 `> 38m` 时为侧翼分队计算并缓存一次性稳定侧翼转折点（消除传统动态绕侧点不断前移的“胡萝卜抖动”），到达转折点或进入 `38m` 后立刻沿原生寻路坡道直插旗圈。
+   - 旗点占领进度 `> 15%` 时自动提高进攻拉扯权重，推动周边进攻 AI 集中压点一鼓作气拿下阵地。
+4. **开阔平地受击生存 + 兵种感知反罚站（保护蹲姿/架枪/狙击/医疗救人）**
+   - 在旗区 `20m` 掩体圈外的开阔平地受击（HP 实时下降）时，立刻触发斜向冲刺蛇皮走位（重击触发闪避跳）并向掩体/旗内突进，绝不站在无烟平地上原地挨打。
+   - **绝不打断掩体架枪与救人**：处于旗区掩体内且未受击时完全放行；未受击的支援兵（机枪架枪）与侦察兵（高点狙击）保持稳定瞄准，一旦挨枪立刻转入战斗横移；医疗兵在开阔地救人/治疗时不会被强行推离。
+5. **实时战术指令热键 & 玩家贴身护卫/医疗救援**
+   - 对局中随时按键盘热键切换全军战术：
+     - **`F11` (`AUTO`)**：自动智能分路 + 4 名贴身近卫（优先 2 名医疗兵）。
+     - **`F9` (`FOLLOW`)**：10 人小队贴身护卫跟随玩家推进。
+     - **`F10` (`CHARGE`)**：全军全线突击，压低侧翼离散度全力冲点。
+   - 玩家血量 `<= 65` 或倒地时，自动调度 `50m` 内友军医疗兵向玩家精准靠拢施救。
+6. **零冲突 `.rdata` 槽位隔离 + 随时安全热卸载**
+   - `EmperorAILoader.exe` 支持自动识别 `BF1OFFLINE.exe` 进程 PID、幂等重复挂载、实时状态监控与 `active_calls` 引用计数等待后的一键热卸载（`rollback`），不重启游戏即可还原原始字节。
+
+---
+
+## Hook 架构与兼容性（零冲突设计）
+
+本模组适配 `bf1bot.dll`（SHA-256: `4516018D57128B9F563F332DD0148BAFB064581558170DB6907C097C8C10285E`），可独立运行，也与 `BF1Bot-AI-Enhanced`（30 钩步兵/载具大脑）及 `BF1-OneLife-Breakthrough` 完全共存：
+
+| Hook | RVA (`bf1bot.dll`) | 长度 | `.rdata` 间接跳转槽 | 职责 |
+| --- | --- | --- | --- | --- |
+| `E1` | `0x0E5235` | 8 B | `0x28BC80` | `Emp_ScoreGoal` — 战略目标评分、突破攻防权重、势头压点与热点反攻 |
+| `E2` | `0x0BB3FF` | 16 B | `0x28BC88` | `Emp_OnCombatMoveOverflow` — 突破 79 人上限的 `0..253` 全员近战走位与防守不背身逃跑 |
+| `E3` | `0x133FDE` | 10 B | `0x28BC90` | `Emp_OnFinalBotMove` — 后置最终运动仲裁（开阔地受击蛇皮冲刺、兵种感知反罚站、重装 `xmm2`） |
+
+> `.rdata` 槽位分区隔离：`bf1_loader` (`B900..B9F8`) · `bf1_ai_brain` (`BA00..BA68`) · `bf1_vehicle_brain` (`BB00..BB78`) · `OneLife` (`BC00..BC18`) · **`EmperorAI` (`BC80..BC90`)**。
+
+---
+
+## 快速开始（真人玩家 2 步即用）
+
+1. 前往 [Releases](https://github.com/balacccpbule-ux/BF1-Emperor-AI/releases) 下载 `BF1-Emperor-AI-v1.0.0-win-x64.zip` 并解压到任意目录。
+2. 启动《战地 1》离线版（`BF1OFFLINE.exe`），双击：
+   - **[`一键挂载帝皇AI.bat`](一键挂载帝皇AI.bat)** — 自动等待游戏窗口与 `bf1bot.dll` 就绪并完成 3 钩挂载（若解压在低完整性下载目录，会自动转存至正常完整性目录 `%LOCALAPPDATA%\BF1EmperorAI` 后注入）。
+   - **[`查看帝皇AI实时战况.bat`](查看帝皇AI实时战况.bat)** — 实时查看 Hook 状态、当前战术指令与各项战术计数器。
+   - **[`切换帝皇AI战术指令.bat`](切换帝皇AI战术指令.bat)** — 菜单切换 `AUTO / FOLLOW / CHARGE`（对局内也可直接按 `F11 / F9 / F10`）。
+   - **[`热卸载帝皇AI.bat`](热卸载帝皇AI.bat)** — 不关游戏实时热卸载并恢复原始字节。
+
+> 如果你想要包含画质预设、多核调校、Steam 状态绑定、`BF1Bot-AI-Enhanced` 30 钩与 50v50 一命突破的完整整合包，请使用 **[BF1-Emperor-Edition](https://github.com/balacccpbule-ux/BF1-Emperor-Edition)**。
+
+---
+
+## 命令行用法 (`EmperorAILoader.exe`)
+
+省略 `--pid` 时会自动查找当前运行的 `BF1OFFLINE.exe`：
+
+```powershell
+# 挂载（幂等，重复执行会自动刷新 enable）
+.\bin\EmperorAILoader.exe inject --enable 1
+
+# 查看实时战况与计数器
+.\bin\EmperorAILoader.exe status
+
+# 切换战术模式（auto / follow / charge）
+.\bin\EmperorAILoader.exe order charge
+
+# 暂停/恢复主开关（不卸载 Hook）
+.\bin\EmperorAILoader.exe enable 0
+
+# 安全热卸载并释放跳板内存
+.\bin\EmperorAILoader.exe rollback
+```
+
+---
+
+## 从源码编译
+
+需要任意 Windows x64 MinGW-w64 / TDM-GCC / MSYS2 `g++.exe`（C++17）：
+
+```powershell
+powershell.exe -ExecutionPolicy Bypass -File .\build.ps1
+# 或手动指定编译器与部署目录：
+powershell.exe -ExecutionPolicy Bypass -File .\build.ps1 -Compiler "C:\msys64\ucrt64\bin\g++.exe" -DeployDir "C:\Path\To\Deploy"
+```
+
+编译产物位于 `bin\bf1_emperor_ai.dll` 与 `bin\EmperorAILoader.exe`（零警告编译）。
+
+---
+
+## 致谢
+
+- [`Misaka_Mikoto_01`](https://space.bilibili.com/519603070) — BF1BOT 离线对战底层框架原作者
+- [`icarusky1/BF1Bot-AI-Enhanced`](https://github.com/icarusky1/BF1Bot-AI-Enhanced) — 30 钩双大脑步兵与载具 AI 框架作者
