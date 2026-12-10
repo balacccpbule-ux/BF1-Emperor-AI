@@ -41,6 +41,8 @@ constexpr uintptr_t BF1_RVA_CTX            = 0x39C92E0;
 constexpr uintptr_t BF1_RVA_WORLD          = 0x39C92E8;
 constexpr uintptr_t BF1_RVA_SOLDIER_VT     = 0x2C6F538;
 constexpr uintptr_t BF1_RVA_HEALTH_VT      = 0x2CC9230;
+constexpr uintptr_t BF1_RVA_PLAYER_EXT_OFF = 0x34AA138;
+constexpr uintptr_t BF1_RVA_IS_WAITING_REV = 0x157F190;
 
 constexpr uint64_t BOT_PERSONA_PREFIX_MASK = 0xFFFFFFFFFFFFFF00ULL;
 constexpr uint64_t BOT_PERSONA_PREFIX_VAL  = 0x4246314400000000ULL;
@@ -101,6 +103,17 @@ uint16_t  g_still_move_ticks[EMP_MAX_BOTS]      = {};
 uint32_t  g_move_seq[EMP_MAX_BOTS]              = {};
 int32_t   g_flank_goal[EMP_MAX_BOTS]            = {};
 Vec3      g_flank_wp[EMP_MAX_BOTS]              = {};
+Vec3      g_anchor_pos[EMP_MAX_BOTS]            = {};
+uint8_t   g_has_anchor_pos[EMP_MAX_BOTS]        = {};
+uint16_t  g_anchor_ticks[EMP_MAX_BOTS]          = {};
+uint8_t   g_bot_wants_move[EMP_MAX_BOTS]        = {};
+uint8_t   g_bot_firing_now[EMP_MAX_BOTS]        = {};
+uint64_t  g_unstuck_until[EMP_MAX_BOTS]         = {};
+uint8_t   g_unstuck_attempts[EMP_MAX_BOTS]      = {};
+uint64_t  g_last_clash_tick[EMP_MAX_BOTS]       = {};
+uintptr_t g_human_last_soldier                  = 0;
+Vec3      g_human_last_pos{};
+uint8_t   g_has_human_last_pos                  = 0;
 uint32_t  g_final_move_calls                    = 0;
 
 uint64_t g_last_dir_tick = 0;
@@ -179,6 +192,30 @@ float ReadSoldierHp(uintptr_t soldier, uintptr_t bf1_base, bool& out_valid) {
     return hp;
 }
 
+bool IsHumanInManDown(uintptr_t sp, uintptr_t last_soldier, uintptr_t bf1_base) {
+    if (sp < 0x10000ULL || last_soldier < 0x10000ULL) return false;
+    uint32_t ext_off = 0;
+    if (!SafeRead(bf1_base + BF1_RVA_PLAYER_EXT_OFF, ext_off) || ext_off < 0x1DE0u || ext_off > 0x4000u) {
+        return false;
+    }
+    using IsWaitingRevFn = uint8_t(__fastcall*)(void*);
+    if (reinterpret_cast<IsWaitingRevFn>(bf1_base + BF1_RVA_IS_WAITING_REV)(reinterpret_cast<void*>(sp + ext_off)) == 0) {
+        return false;
+    }
+    uintptr_t vt = 0;
+    if (!SafeRead(last_soldier, vt) || vt != bf1_base + BF1_RVA_SOLDIER_VT) return false;
+    uintptr_t hc = 0;
+    if (!SafeRead(last_soldier + 0x210, hc) || hc < 0x10000ULL) return false;
+    uintptr_t hcvt = 0;
+    if (!SafeRead(hc, hcvt) || hcvt != bf1_base + BF1_RVA_HEALTH_VT) return false;
+    float hp = 1.0f;
+    if (!SafeRead(hc + 0x20, hp) || hp > 0.0f) return false;
+    uintptr_t owner_ref = 0, owner_ptr = 0;
+    if (!SafeRead(last_soldier + 0x290, owner_ref) || owner_ref < 0x10000ULL) return false;
+    if (!SafeRead(owner_ref, owner_ptr) || owner_ptr != sp + 0x08) return false;
+    return true;
+}
+
 float Dist2DSq(const Vec3& a, const Vec3& b) {
     float dx = a.x - b.x;
     float dz = a.z - b.z;
@@ -244,6 +281,17 @@ void ClearRoundCaches() {
     std::memset(g_move_seq, 0, sizeof(g_move_seq));
     std::fill_n(g_flank_goal, EMP_MAX_BOTS, -1);
     std::fill_n(g_flank_wp, EMP_MAX_BOTS, Vec3{});
+    std::fill_n(g_anchor_pos, EMP_MAX_BOTS, Vec3{});
+    std::memset(g_has_anchor_pos, 0, sizeof(g_has_anchor_pos));
+    std::memset(g_anchor_ticks, 0, sizeof(g_anchor_ticks));
+    std::memset(g_bot_wants_move, 0, sizeof(g_bot_wants_move));
+    std::memset(g_bot_firing_now, 0, sizeof(g_bot_firing_now));
+    std::memset(g_unstuck_until, 0, sizeof(g_unstuck_until));
+    std::memset(g_unstuck_attempts, 0, sizeof(g_unstuck_attempts));
+    std::memset(g_last_clash_tick, 0, sizeof(g_last_clash_tick));
+    g_human_last_soldier = 0;
+    g_human_last_pos = Vec3{};
+    g_has_human_last_pos = 0;
 }
 
 void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
@@ -430,9 +478,19 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
                         if (active_sol[s].sp == human_sp) {
                             human_pos = active_sol[s].pos;
                             human_valid = true;
+                            if (hp > 0.0f) {
+                                g_human_last_soldier = sol;
+                                g_human_last_pos = human_pos;
+                                g_has_human_last_pos = 1;
+                            }
                             break;
                         }
                     }
+                } else if (sol == 0 && g_has_human_last_pos && IsHumanInManDown(human_sp, g_human_last_soldier, bf1_base)) {
+                    // Human is downed in ManDown and revivable — actively pull nearby medics to revive!
+                    human_pos = g_human_last_pos;
+                    human_valid = true;
+                    human_needs_medic = true;
                 }
                 break;
             }
@@ -487,6 +545,13 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
             g_bot_exposed_open[i] = 0;
             g_still_move_ticks[i] = 0;
             g_flank_goal[i] = -1;
+            g_has_anchor_pos[i] = 0;
+            g_anchor_ticks[i] = 0;
+            g_bot_wants_move[i] = 0;
+            g_bot_firing_now[i] = 0;
+            g_unstuck_until[i] = 0;
+            g_unstuck_attempts[i] = 0;
+            g_last_clash_tick[i] = 0;
             continue;
         }
         g_was_alive[i] = 1;
@@ -571,48 +636,122 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
         uintptr_t nav = bf1bot_base + RVA_BOT_NAV_BASE + static_cast<uintptr_t>(i) * BOT_NAV_STRIDE;
 
         uint8_t search_started = 1;
-        if (!SafeRead(nav + NAV_OFF_SEARCH_STARTED, search_started) || search_started != 0) continue;
+        SafeRead(nav + NAV_OFF_SEARCH_STARTED, search_started);
 
         int32_t goal_idx = -1;
         SafeRead(nav + NAV_OFF_GOAL_IDX, goal_idx);
-        if (goal_idx < 0 || static_cast<uint32_t>(goal_idx) >= g_goal_cnt || !g_goals[goal_idx].valid) continue;
-
-        Vec3 gpos = g_goals[goal_idx].pos;
-        Vec3 cur_tpos{};
-        SafeRead(nav + NAV_OFF_TPOS_X, cur_tpos.x);
-        SafeRead(nav + NAV_OFF_TPOS_Y, cur_tpos.y);
-        SafeRead(nav + NAV_OFF_TPOS_Z, cur_tpos.z);
+        bool has_valid_goal = (goal_idx >= 0 && static_cast<uint32_t>(goal_idx) < g_goal_cnt && g_goals[goal_idx].valid);
+        Vec3 gpos = has_valid_goal ? g_goals[goal_idx].pos : g_bot_pos[i];
 
         bool has_pos = (g_bot_has_pos[i] != 0);
-        float dist_to_goal_sq = has_pos ? Dist2DSq(g_bot_pos[i], gpos) : 9999.0f;
+        float dist_to_goal_sq = (has_pos && has_valid_goal) ? Dist2DSq(g_bot_pos[i], gpos) : 9999.0f;
 
-        // Real physical anti-stuck tracking (~every 30 ticks / 3s window)
+        // 2-Tier Physical + Nav Escalating Anti-Stuck (runs even when A* search_started != 0!)
         bool real_stuck = false;
         if (has_pos) {
             if (!g_has_prev_real_pos[i]) {
                 g_prev_real_pos[i] = g_bot_pos[i];
                 g_has_prev_real_pos[i] = 1;
                 g_still_ticks[i] = 0;
-            } else if (Dist2DSq(g_bot_pos[i], g_prev_real_pos[i]) < 1.2f * 1.2f) {
-                g_still_ticks[i] += 1;
-                if (g_still_ticks[i] >= 40 && dist_to_goal_sq > 144.0f) {
+            } else if (Dist2DSq(g_bot_pos[i], g_prev_real_pos[i]) < 1.5f * 1.5f) {
+                if (g_bot_wants_move[i] && !g_bot_firing_now[i] && now_tick >= g_unstuck_until[i]) {
+                    g_still_ticks[i] += 1;
+                    if (g_still_ticks[i] >= 25) {
+                        g_still_ticks[i] = 0;
+                        real_stuck = true;
+                    }
+                } else if (!g_bot_wants_move[i]) {
                     g_still_ticks[i] = 0;
-                    real_stuck = true;
                 }
             } else {
                 g_prev_real_pos[i] = g_bot_pos[i];
                 g_still_ticks[i] = 0;
             }
-        }
-        if (real_stuck) {
-            float jx = ((i & 1) ? 7.5f : -7.5f);
-            float jz = ((i & 2) ? 7.5f : -7.5f);
-            Vec3 nudge{gpos.x + jx, gpos.y, gpos.z + jz};
-            if (WriteBotTargetPos(bf1bot_base, i, nudge, true)) {
-                g_s.unstuck_nudges += 1;
-                continue;
+
+            // Macro-oscillation detector (catches bots pacing 2m back & forth in rooms/corners/trenches)
+            if (!g_has_anchor_pos[i]) {
+                g_anchor_pos[i] = g_bot_pos[i];
+                g_has_anchor_pos[i] = 1;
+                g_anchor_ticks[i] = 0;
+            } else if (Dist2DSq(g_bot_pos[i], g_anchor_pos[i]) >= 4.5f * 4.5f) {
+                g_anchor_pos[i] = g_bot_pos[i];
+                g_anchor_ticks[i] = 0;
+                g_unstuck_attempts[i] = 0;
+            } else if (!real_stuck && g_bot_wants_move[i] &&
+                       dist_to_goal_sq > 20.0f * 20.0f &&
+                       now_tick >= g_under_fire_until[i] &&
+                       g_bot_cls[i] != 3 &&
+                       now_tick >= g_unstuck_until[i]) {
+                g_anchor_ticks[i] += 1;
+                if (g_anchor_ticks[i] >= 65) {
+                    g_anchor_ticks[i] = 0;
+                    real_stuck = true;
+                }
             }
         }
+        if (real_stuck) {
+            uint8_t attempt = static_cast<uint8_t>(std::min<int>(g_unstuck_attempts[i] + 1, 10));
+            g_unstuck_attempts[i] = attempt;
+            g_unstuck_until[i] = now_tick + 42ULL; // ~1.4s physical vault + backout/sidestep
+            g_s.unstuck_nudges += 1;
+
+            if (search_started == 0) {
+                Vec3 escape_pt{};
+                bool has_escape = false;
+                if (attempt <= 2) {
+                    float dx = gpos.x - g_bot_pos[i].x;
+                    float dz = gpos.z - g_bot_pos[i].z;
+                    float len = std::sqrt(dx * dx + dz * dz);
+                    float nx = (len > 1.0f) ? (dx / len) : 1.0f;
+                    float nz = (len > 1.0f) ? (dz / len) : 0.0f;
+                    float sign = ((attempt + i) & 1u) ? 1.0f : -1.0f;
+                    escape_pt = Vec3{
+                        g_bot_pos[i].x - nx * 4.0f - nz * 14.0f * sign,
+                        g_bot_pos[i].y,
+                        g_bot_pos[i].z - nz * 4.0f + nx * 14.0f * sign
+                    };
+                    has_escape = true;
+                } else {
+                    // Escalation >= 3: route to nearest living teammate on open NavMesh (preferring closer to goal)
+                    float best_score = 1e9f;
+                    for (uint32_t s = 0; s < active_sol_cnt; ++s) {
+                        if (active_sol[s].team != team || active_sol[s].sp == g_bot_sp[i]) continue;
+                        float d2 = Dist2DSq(g_bot_pos[i], active_sol[s].pos);
+                        if (d2 < 10.0f * 10.0f || d2 > 85.0f * 85.0f) continue;
+                        float dg = has_valid_goal ? Dist2DSq(active_sol[s].pos, gpos) : 0.0f;
+                        float sc = d2 + dg * 0.25f;
+                        if (sc < best_score) {
+                            best_score = sc;
+                            escape_pt = active_sol[s].pos;
+                            has_escape = true;
+                        }
+                    }
+                    if (attempt >= 4 && valid_goal_count >= 2 && has_valid_goal) {
+                        for (uint32_t g = 0; g < g_goal_cnt; ++g) {
+                            uint32_t cand = (static_cast<uint32_t>(goal_idx) + 1u + g) % g_goal_cnt;
+                            if (g_goals[cand].valid && static_cast<int32_t>(cand) != goal_idx) {
+                                int32_t next_g = static_cast<int32_t>(cand);
+                                uint64_t zero = 0;
+                                SafeWrite(nav + NAV_OFF_GOAL_IDX, next_g);
+                                SafeWrite(nav + NAV_OFF_NEXT_REPLAN, zero);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (has_escape) {
+                    WriteBotTargetPos(bf1bot_base, i, escape_pt, true);
+                }
+            }
+            continue;
+        }
+
+        if (search_started != 0 || !has_valid_goal) continue;
+
+        Vec3 cur_tpos{};
+        SafeRead(nav + NAV_OFF_TPOS_X, cur_tpos.x);
+        SafeRead(nav + NAV_OFF_TPOS_Y, cur_tpos.y);
+        SafeRead(nav + NAV_OFF_TPOS_Z, cur_tpos.z);
 
         // Open-Ground Under-Fire Cover Dash: never linger on flat ground while soaking shots!
         if (g_bot_exposed_open[i] && now_tick < g_under_fire_until[i] &&
@@ -689,14 +828,13 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
         }
 
         // =====================================================================
-        // IRON-FORTRESS DEFENDER DOCTRINE (Breakthrough Team 2)
+        // AGGRESSIVE COUNTER-ASSAULT DEFENDER DOCTRINE (Breakthrough Team 2)
         // =====================================================================
         if (mode == 2 && team == 2) {
             // 1. Dynamic Defender Emergency Reinforcement (break 24/24 static deadlock!)
             if (valid_goal_count >= 2 && hot_goal >= 0 && has_quiet_goal &&
                 goal_idx != hot_goal &&
                 (now_tick >= g_last_goal_switch_tick[i] + 90)) {
-                // Only pull from quiet flag or reserve bots (80% if completely quiet, 70% if lightly contested)
                 const GoalInfo& cur_g = g_goals[goal_idx];
                 bool completely_quiet = (cur_g.owner == 2 && cur_g.enemy_near_t2 == 0 && cur_g.prog >= 99.0f);
                 bool lightly_contested = (cur_g.owner == 2 && cur_g.enemy_near_t2 <= 2);
@@ -713,41 +851,86 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
                 }
             }
 
-            // 2. Natural NavMesh/Cover Preservation inside flag; only rally distant (> 22m) Defenders to reverse-slope interior
+            const GoalInfo& cur_g = g_goals[goal_idx];
+            bool flag_hot = (cur_g.owner != 2 || cur_g.prog < 94.0f || cur_g.enemy_near_t2 >= 2);
+
+            // 2. Contested/Lost Flag Counter-Recap Push: hunt attackers inside 32m of flag!
+            if (flag_hot && has_pos) {
+                if (g_bot_cls[i] != 3 && (now_tick >= g_last_clash_tick[i] + 75)) {
+                    Vec3 best_enemy{};
+                    float best_d2 = 32.0f * 32.0f;
+                    bool found_enemy = false;
+                    for (uint32_t s = 0; s < active_sol_cnt; ++s) {
+                        if (active_sol[s].team != 1) continue;
+                        if (Dist2DSq(active_sol[s].pos, gpos) > 32.0f * 32.0f) continue;
+                        float d2 = Dist2DSq(g_bot_pos[i], active_sol[s].pos);
+                        if (d2 < best_d2) {
+                            best_d2 = d2;
+                            best_enemy = active_sol[s].pos;
+                            found_enemy = true;
+                        }
+                    }
+                    if (found_enemy && best_d2 > 6.0f * 6.0f) {
+                        if (WriteBotTargetPosIfChanged(bf1bot_base, i, cur_tpos, best_enemy, 5.0f, true)) {
+                            g_last_clash_tick[i] = now_tick;
+                            g_s.flank_waypoints_set += 1;
+                            continue;
+                        }
+                    }
+                }
+                if (dist_to_goal_sq > 18.0f * 18.0f) {
+                    if (WriteBotTargetPosIfChanged(bf1bot_base, i, cur_tpos, gpos, 5.0f, false)) {
+                        g_s.flank_waypoints_set += 1;
+                    }
+                }
+                continue;
+            }
+
+            // 3. Vanguard Counter-Push: Assault + half of Medic/Support push approaching attackers within 65m of flag!
+            bool is_vanguard = (g_bot_cls[i] == 0) || (g_bot_cls[i] != 3 && (i & 1u) == 0u);
+            if (is_vanguard && has_pos && (now_tick >= g_last_clash_tick[i] + 105)) {
+                Vec3 best_enemy{};
+                float best_d2 = 65.0f * 65.0f;
+                bool found_enemy = false;
+                for (uint32_t s = 0; s < active_sol_cnt; ++s) {
+                    if (active_sol[s].team != 1) continue;
+                    if (Dist2DSq(active_sol[s].pos, gpos) > 65.0f * 65.0f) continue;
+                    float d2 = Dist2DSq(g_bot_pos[i], active_sol[s].pos);
+                    if (d2 < best_d2) {
+                        best_d2 = d2;
+                        best_enemy = active_sol[s].pos;
+                        found_enemy = true;
+                    }
+                }
+                if (found_enemy && best_d2 > 10.0f * 10.0f) {
+                    if (WriteBotTargetPosIfChanged(bf1bot_base, i, cur_tpos, best_enemy, 6.0f, false)) {
+                        g_last_clash_tick[i] = now_tick;
+                        g_s.flank_waypoints_set += 1;
+                        continue;
+                    }
+                }
+            }
+
+            // 4. Garrison Defenders: preserve natural cover inside 22m; rally distant Defenders into flag interior
             if (has_pos && dist_to_goal_sq <= 22.0f * 22.0f) {
-                continue; // Let bf1bot + bf1_ai_brain pick natural trenches/rocks/crouch/bipod cover!
+                continue;
             }
             bool tpos_stale = !std::isfinite(cur_tpos.x) || !std::isfinite(cur_tpos.z) ||
                               (cur_tpos.x == 0.0f && cur_tpos.z == 0.0f) ||
                               (Dist2DSq(cur_tpos, gpos) > 26.0f * 26.0f);
             if (dist_to_goal_sq > 484.0f && tpos_stale) {
-                Vec3 rally = gpos;
-                if (has_attacker_front) {
-                    float fx = t1_centroid.x - gpos.x;
-                    float fz = t1_centroid.z - gpos.z;
-                    float flen = std::sqrt(fx * fx + fz * fz);
-                    if (flen > 1.0f) {
-                        float nx = fx / flen, nz = fz / flen;
-                        float lat = (static_cast<float>((i * 7) % 13) / 12.0f * 2.0f - 1.0f) * 4.0f;
-                        rally = Vec3{
-                            gpos.x - nx * 3.5f - nz * lat,
-                            gpos.y,
-                            gpos.z - nz * 3.5f + nx * lat
-                        };
-                    }
-                }
-                if (WriteBotTargetPosIfChanged(bf1bot_base, i, cur_tpos, rally, 5.0f, false)) {
+                if (WriteBotTargetPosIfChanged(bf1bot_base, i, cur_tpos, gpos, 5.0f, false)) {
                     g_s.flank_waypoints_set += 1;
                 }
             }
-            continue; // Never run lowhp_retreats or 360 death_alerts on Defenders!
+            continue;
         }
 
         // =====================================================================
-        // ATTACKER / GENERAL DOCTRINE (Team 1 / Conquest)
+        // ATTACKER / GENERAL AGGRESSIVE CLASH DOCTRINE (Team 1 / Conquest)
         // =====================================================================
-        // (a) Low-HP retreat ONLY if > 20m away from objective and critical (< 32 HP)
-        if (g_bot_hp[i] > 0.0f && g_bot_hp[i] < 32.0f && t1_med_cnt > 0 && dist_to_goal_sq > 400.0f) {
+        // (a) Low-HP retreat ONLY if > 32m away from objective and critically wounded (< 22 HP)
+        if (g_bot_hp[i] > 0.0f && g_bot_hp[i] < 22.0f && t1_med_cnt > 0 && dist_to_goal_sq > 1024.0f) {
             if (Dist2DSq(t1_med_pos, gpos) > 100.0f) {
                 Vec3 retreat_pos{
                     t1_med_pos.x + static_cast<float>((static_cast<int>(i & 3) - 1) * 2),
@@ -756,6 +939,32 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
                 };
                 if (WriteBotTargetPosIfChanged(bf1bot_base, i, cur_tpos, retreat_pos, 5.0f, false)) {
                     g_s.lowhp_retreats += 1;
+                    continue;
+                }
+            }
+        }
+
+        // (a2) Close-Range Clash Drive: Assault + half of Medic/Support within 45m of flag push straight into nearby enemies!
+        bool clash_eligible = (g_bot_cls[i] == 0) || (g_bot_cls[i] != 3 && (i & 1u) == 0u);
+        if (clash_eligible && has_pos && dist_to_goal_sq <= 45.0f * 45.0f &&
+            (now_tick >= g_last_clash_tick[i] + 90)) {
+            Vec3 best_enemy{};
+            float best_d2 = 38.0f * 38.0f;
+            bool found_enemy = false;
+            for (uint32_t s = 0; s < active_sol_cnt; ++s) {
+                if (active_sol[s].team == team) continue;
+                if (Dist2DSq(active_sol[s].pos, gpos) > 32.0f * 32.0f) continue;
+                float d2 = Dist2DSq(g_bot_pos[i], active_sol[s].pos);
+                if (d2 >= 10.0f * 10.0f && d2 < best_d2) {
+                    best_d2 = d2;
+                    best_enemy = active_sol[s].pos;
+                    found_enemy = true;
+                }
+            }
+            if (found_enemy) {
+                if (WriteBotTargetPosIfChanged(bf1bot_base, i, cur_tpos, best_enemy, 5.0f, false)) {
+                    g_last_clash_tick[i] = now_tick;
+                    g_s.flank_waypoints_set += 1;
                     continue;
                 }
             }
@@ -792,8 +1001,8 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
         }
         if (alerted) continue;
 
-        // (c) Stable Cached 3-Lane Flanking (> 38m from flag); inside 38m or once turn reached, push straight into cap!
-        if (has_pos && dist_to_goal_sq > 1444.0f) {
+        // (c) Tighter 3-Lane Assault Flanking (> 34m from flag); inside 34m or once turn reached, push straight into cap!
+        if (has_pos && dist_to_goal_sq > 1156.0f) {
             uint32_t lane = i % 3; // 0=center, 1=left, 2=right
             if (lane != 0) {
                 if (g_flank_goal[i] != goal_idx) {
@@ -802,18 +1011,18 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
                     float len = std::sqrt(dx * dx + dz * dz);
                     if (len > 1.0f) {
                         float nx = dx / len, nz = dz / len;
-                        float spread = (g_s.order_mode == EMP_ORDER_ALL_OUT_CHARGE) ? 6.0f : 12.0f;
+                        float spread = (g_s.order_mode == EMP_ORDER_ALL_OUT_CHARGE) ? 5.0f : 8.0f;
                         float sign = (lane == 1) ? 1.0f : -1.0f;
                         g_flank_wp[i] = Vec3{
-                            gpos.x + nx * 24.0f - nz * sign * spread,
+                            gpos.x + nx * 16.0f - nz * sign * spread,
                             g_bot_pos[i].y,
-                            gpos.z + nz * 24.0f + nx * sign * spread
+                            gpos.z + nz * 16.0f + nx * sign * spread
                         };
                         g_flank_goal[i] = goal_idx;
                     }
                 }
                 if (g_flank_goal[i] == goal_idx) {
-                    if (Dist2DSq(g_bot_pos[i], g_flank_wp[i]) <= 14.0f * 14.0f) {
+                    if (Dist2DSq(g_bot_pos[i], g_flank_wp[i]) <= 12.0f * 12.0f) {
                         g_flank_goal[i] = -1; // Flank turn complete -> push straight into flag
                     } else if (WriteBotTargetPosIfChanged(bf1bot_base, i, cur_tpos, g_flank_wp[i], 5.0f, false)) {
                         g_s.flank_waypoints_set += 1;
@@ -870,11 +1079,11 @@ __declspec(dllexport) float __fastcall Emp_ScoreGoal(
     if (g_s.game_mode == 2) {
         if (self_team == 1) {
             if (g.owner != 1) {
-                delta -= 80.0f;
+                delta -= 95.0f;
                 if (g.prog > 15.0f && g.prog < 98.0f) {
-                    delta -= 80.0f;
+                    delta -= 90.0f;
                 } else if (g.prog > 5.0f && g.prog < 98.0f) {
-                    delta -= 65.0f;
+                    delta -= 70.0f;
                 }
                 if (enemy_cnt > 1) {
                     uint32_t squad = (bot_idx >> 2) % enemy_cnt;
@@ -889,12 +1098,12 @@ __declspec(dllexport) float __fastcall Emp_ScoreGoal(
                 delta += 250.0f;
             }
         } else {
-            // Iron-Fortress Defender scoring: scale dynamically by threat_score so quiet flags send reinforcements
+            // Aggressive Counter-Assault Defender scoring: converge rapidly onto threatened/contested flags
             bool threatened = (g.owner != 2) || (g.prog < 96.0f) || (g.enemy_near_t2 > 0);
             if (threatened) {
-                delta -= 140.0f + std::min(160.0f, g.threat_score * 0.8f);
+                delta -= 160.0f + std::min(180.0f, g.threat_score * 0.9f);
                 if (g.owner != 2 || g.prog < 60.0f) {
-                    delta -= 45.0f; // Urgent counter-recap pull
+                    delta -= 65.0f; // Urgent counter-recap pull
                 }
             } else if (g_goal_cnt > 1) {
                 uint32_t squad = (bot_idx >> 2) % g_goal_cnt;
@@ -937,7 +1146,7 @@ __declspec(dllexport) void __fastcall Emp_OnCombatMoveOverflow(
         g_s.overflow_bots_seen = bot_idx;
     }
 
-    if (!visible || !std::isfinite(dist) || dist <= 0.1f || dist > 55.0f) {
+    if (!visible || !std::isfinite(dist) || dist <= 0.1f || dist > 65.0f) {
         return;
     }
 
@@ -950,33 +1159,73 @@ __declspec(dllexport) void __fastcall Emp_OnCombatMoveOverflow(
     uint8_t* raw = reinterpret_cast<uint8_t*>(move_out);
     float side_sign = (((now_tick + bot_idx * 7ULL) / 26ULL) & 1ULL) ? 1.0f : -1.0f;
 
-    // Defenders in Breakthrough NEVER turn back & flee inside point!
+    // Defenders in Breakthrough: NEVER backpedal; actively counter-charge visible attackers!
     if (g_s.game_mode == 2 && team == 2) {
-        if (move_out[0] < -0.15f) {
+        if (move_out[0] < 0.0f) {
             move_out[0] = 0.0f;
+        }
+        if (hp >= 35.0f) {
+            if (cls == 0 && dist <= 45.0f) {
+                if (move_out[0] < 0.72f) move_out[0] = 0.72f;
+                move_out[1] = side_sign * 0.62f;
+                InterlockedIncrement64(reinterpret_cast<volatile LONGLONG*>(&g_s.overflow_combat_moves));
+                return;
+            } else if (cls == 1 && dist <= 38.0f) {
+                if (move_out[0] < 0.55f) move_out[0] = 0.55f;
+                move_out[1] = side_sign * 0.58f;
+                InterlockedIncrement64(reinterpret_cast<volatile LONGLONG*>(&g_s.overflow_combat_moves));
+                return;
+            } else if (cls == 2 && dist <= 40.0f) {
+                if (move_out[0] < 0.42f) move_out[0] = 0.42f;
+                move_out[1] = side_sign * 0.48f;
+                InterlockedIncrement64(reinterpret_cast<volatile LONGLONG*>(&g_s.overflow_combat_moves));
+                return;
+            } else if (cls == 3 && dist < 22.0f) {
+                move_out[1] = side_sign * 0.45f;
+                raw[0x13] = 0;
+                InterlockedIncrement64(reinterpret_cast<volatile LONGLONG*>(&g_s.overflow_combat_moves));
+                return;
+            }
         }
         if (bot_idx >= 79 || std::fabs(move_out[1]) < 0.12f) {
             move_out[1] = side_sign * 0.55f;
-            raw[0x13] = 0; // hold fire line with steady aim
+            raw[0x13] = 0;
             InterlockedIncrement64(reinterpret_cast<volatile LONGLONG*>(&g_s.overflow_combat_moves));
         }
         return;
     }
 
-    if (hp > 0.0f && hp < 35.0f && dist > 14.0f) {
-        move_out[0] = -0.65f;
+    // Attackers / General: only back off when critically wounded at long-mid range; otherwise push & clash!
+    if (hp > 0.0f && hp < 25.0f && dist > 22.0f) {
+        move_out[0] = -0.55f;
         move_out[1] = side_sign * 0.85f;
         raw[0x13]   = 0;
         InterlockedIncrement64(reinterpret_cast<volatile LONGLONG*>(&g_s.overflow_combat_moves));
         return;
     }
 
+    if (hp >= 35.0f) {
+        if (cls == 0 && dist <= 45.0f) {
+            if (move_out[0] < 0.78f) move_out[0] = 0.78f;
+            move_out[1] = side_sign * 0.68f;
+            InterlockedIncrement64(reinterpret_cast<volatile LONGLONG*>(&g_s.overflow_combat_moves));
+            return;
+        } else if (cls == 1 && dist <= 38.0f) {
+            if (move_out[0] < 0.58f) move_out[0] = 0.58f;
+            move_out[1] = side_sign * 0.62f;
+            InterlockedIncrement64(reinterpret_cast<volatile LONGLONG*>(&g_s.overflow_combat_moves));
+            return;
+        } else if (cls == 2 && dist <= 42.0f) {
+            if (move_out[0] < 0.48f) move_out[0] = 0.48f;
+            move_out[1] = side_sign * 0.48f;
+            InterlockedIncrement64(reinterpret_cast<volatile LONGLONG*>(&g_s.overflow_combat_moves));
+            return;
+        }
+    }
+
     if (bot_idx >= 79 || std::fabs(move_out[1]) < 0.12f) {
         float strafe_amp = (cls == 0 || cls == 1) ? 0.72f : 0.48f;
         move_out[1] = side_sign * strafe_amp;
-        if (cls == 0 && dist < 18.0f && hp >= 55.0f) {
-            if (move_out[0] < 0.55f) move_out[0] = 0.55f;
-        }
         InterlockedIncrement64(reinterpret_cast<volatile LONGLONG*>(&g_s.overflow_combat_moves));
     }
 }
@@ -1006,6 +1255,27 @@ __declspec(dllexport) void __fastcall Emp_OnFinalBotMove(
     uint8_t firing = raw[0x10];
     uint8_t ads    = raw[0x11];
 
+    g_bot_wants_move[bot_idx] = (std::fabs(move_out[0]) > 0.25f || std::fabs(move_out[1]) > 0.25f) ? 1 : 0;
+    g_bot_firing_now[bot_idx] = (firing != 0 || ads != 0) ? 1 : 0;
+
+    // Priority 0: Active Physical Unstuck Escape (Vault/Jump -> Back-out & Wide Lateral Sidestep)
+    if (dir_tick < g_unstuck_until[bot_idx]) {
+        uint64_t rem = g_unstuck_until[bot_idx] - dir_tick;
+        float esc_side = ((bot_idx + g_unstuck_attempts[bot_idx]) & 1u) ? 1.0f : -1.0f;
+        if (rem > 28ULL) {
+            move_out[0] = 0.85f;
+            move_out[1] = esc_side * 0.70f;
+            raw[0x13] = 1;
+            if ((seq & 3u) == 0u) raw[0x12] = 1; // pulse jump/vault edge
+        } else {
+            move_out[0] = -0.55f;
+            move_out[1] = esc_side * 1.0f;
+            raw[0x13] = 0;
+        }
+        g_still_move_ticks[bot_idx] = 0;
+        return;
+    }
+
     bool under_fire = (dir_tick < g_under_fire_until[bot_idx]);
     bool exposed    = (g_bot_exposed_open[bot_idx] != 0);
     int32_t team    = g_bot_team[bot_idx];
@@ -1016,7 +1286,7 @@ __declspec(dllexport) void __fastcall Emp_OnFinalBotMove(
         uint32_t period = 16u + (bot_idx % 7u);
         float side = (((seq + bot_idx * 5u) / period) & 1u) ? 1.0f : -1.0f;
         if (g_s.game_mode == 2 && team == 2) {
-            if (move_out[0] < 0.55f) move_out[0] = 0.55f;
+            if (move_out[0] < 0.70f) move_out[0] = 0.70f;
         } else {
             if (move_out[0] < 0.80f) move_out[0] = 0.80f;
         }
