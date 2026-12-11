@@ -631,7 +631,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (cmd == "version" || cmd == "--version") {
-        std::printf("BF1-Emperor-AI v1.0.4 (ABI v%u, 3 hooks: E1@0x0E5235 E2@0x0BB3FF E3@0x133FDE)\n", EMP_VERSION);
+        std::printf("BF1-Emperor-AI v1.0.5 (ABI v%u, 3 hooks: E1@0x0E5235 E2@0x0BB3FF E3@0x133FDE)\n", EMP_VERSION);
         return 0;
     }
     if (cmd == "dump-tramps") {

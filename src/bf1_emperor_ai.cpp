@@ -49,13 +49,38 @@ constexpr size_t    BOT_LOADOUT_STRIDE     = 0x80;
 
 constexpr uintptr_t RVA_SUPPORT_TASKS      = 0xD9C010; // stride 0x478 per bot
 constexpr size_t    SUPPORT_TASK_STRIDE    = 0x478;
+constexpr size_t    SUP_OFF_OWNER_SOL      = 0x00; // uintptr_t
+constexpr size_t    SUP_OFF_TARGET_SP      = 0x08; // uintptr_t
 constexpr size_t    SUP_OFF_TARGET_SOL     = 0x10; // uintptr_t
 constexpr size_t    SUP_OFF_TASK_KIND      = 0x18; // int32_t (1 = REVIVE)
-constexpr size_t    SUP_OFF_STAGE          = 0x20; // int32_t (< 3 active)
+constexpr size_t    SUP_OFF_SLOT           = 0x1C; // int32_t (2 or 5 = Syringe)
+constexpr size_t    SUP_OFF_STAGE          = 0x20; // int32_t (0=approach, 1=equip, 2=charge/revive, 3+=done)
+constexpr size_t    SUP_OFF_START_TICK     = 0x30; // uint64_t
+constexpr size_t    SUP_OFF_STAGE_START    = 0x38; // uint64_t
+constexpr size_t    SUP_OFF_STALL_TICK     = 0x40; // uint64_t
+constexpr size_t    SUP_OFF_PAUSE_UNTIL    = 0x50; // uint64_t
+constexpr size_t    SUP_OFF_FREEZE_UNTIL   = 0x60; // uint64_t
 constexpr size_t    SUP_OFF_ACTION_CD      = 0x70; // uint64_t second support/revive scan cooldown (0x1800F41A1)
+constexpr size_t    SUP_OFF_TARGET_POS     = 0xA0; // Vec3 (12 bytes)
+constexpr size_t    SUP_OFF_STAND_POS      = 0xAC; // Vec3 (12 bytes)
+constexpr size_t    SUP_OFF_TARGET_TEAM    = 0xB8; // int32_t
+constexpr size_t    SUP_OFF_DOWNED_IDX     = 0xBC; // int32_t
+constexpr size_t    SUP_OFF_CLIP           = 0xC0; // int32_t
+constexpr size_t    SUP_OFF_RESERVE        = 0xC4; // int32_t
+constexpr size_t    SUP_OFF_FLAGS_C8       = 0xC8; // uint8_t[3]
+constexpr size_t    SUP_OFF_FLAGS_400      = 0x400; // uint16_t
+constexpr size_t    SUP_OFF_REQ_ID         = 0x404; // uint32_t (0x70000000 | seq)
+constexpr size_t    SUP_OFF_CHARGE_TICKS   = 0x408; // uint32_t (vanilla 45..90 -> 15 for instant revive)
+constexpr size_t    SUP_OFF_NAV_WAIT       = 0x410; // uint64_t
 constexpr size_t    SUP_OFF_NEXT_SCAN      = 0x418; // uint64_t
+constexpr size_t    SUP_OFF_RETRY_TICK     = 0x420; // uint64_t
+constexpr size_t    SUP_OFF_NAV_TIMEOUT    = 0x428; // uint64_t
 constexpr size_t    SUP_OFF_BL_SOL_BASE    = 0x430; // uintptr_t[4]
 constexpr size_t    SUP_OFF_BL_EXP_BASE    = 0x450; // uint64_t[4]
+
+constexpr uintptr_t RVA_FN_QUERY_SUP_SLOT  = 0x0A8F90; // bool __fastcall(uintptr_t sol, uint32_t bot_idx, int32_t slot, SupportSlotInfo* out)
+constexpr uintptr_t RVA_FN_CAN_REVIVE      = 0x0A8B00; // bool __fastcall(uintptr_t medic_sp, SupportSlotInfo* info, uintptr_t tgt_sp, uintptr_t tgt_sol, Vec3* out_pos)
+constexpr uintptr_t RVA_REVIVE_REQ_SEQ     = 0xDE3F28; // uint32_t monotonic request sequence
 
 constexpr uintptr_t RVA_DOWNED_COUNT       = 0xDE7700; // uint32_t
 constexpr uintptr_t RVA_DOWNED_TABLE       = 0xDE4730; // stride 0x30: +0x00=sp,+0x08=sol,+0x10/14/18=xyz
@@ -167,6 +192,7 @@ float     g_spread_side[EMP_MAX_BOTS]           = {};
 uint64_t  g_push_until[EMP_MAX_BOTS]            = {};
 uintptr_t g_human_last_soldier                  = 0;
 Vec3      g_human_last_pos{};
+Vec3      g_human_rescue_pos{};
 uint8_t   g_has_human_last_pos                  = 0;
 bool      g_human_mandown_active                = false;
 bool      g_human_mandown_reviver_locked        = false;
@@ -275,6 +301,155 @@ bool IsHumanInManDown(uintptr_t sp, uintptr_t last_soldier, uintptr_t bf1_base) 
     uintptr_t owner_ref = 0, owner_ptr = 0;
     if (!SafeRead(last_soldier + 0x290, owner_ref) || owner_ref < 0x10000ULL) return false;
     if (!SafeRead(owner_ref, owner_ptr) || owner_ptr != sp + 0x08) return false;
+    bool is_md = false, is_rev = false;
+    uintptr_t fn_md = 0;
+    if (SafeRead(vt + 0x358, fn_md) && fn_md > 0x10000ULL) {
+        using BoolFn = uint8_t(__fastcall*)(void*);
+        is_md = (reinterpret_cast<BoolFn>(fn_md)(reinterpret_cast<void*>(last_soldier)) != 0);
+    }
+    uintptr_t sub_vt = 0, fn_rev = 0;
+    if (SafeRead(last_soldier + 0x4C0, sub_vt) && sub_vt > 0x10000ULL &&
+        SafeRead(sub_vt + 0x08, fn_rev) && fn_rev > 0x10000ULL) {
+        using BoolFn = uint8_t(__fastcall*)(void*);
+        is_rev = (reinterpret_cast<BoolFn>(fn_rev)(reinterpret_cast<void*>(last_soldier + 0x4C0)) != 0);
+    }
+    return (is_md || is_rev);
+}
+
+float Dist2DSq(const Vec3& a, const Vec3& b);
+
+struct SupportSlotInfo {
+    uintptr_t wep = 0;
+    uintptr_t wep_comp = 0;
+    int32_t   slot = 0;
+    int32_t   kind = 0; // 1 = Syringe
+    int32_t   clip = 0;
+    int32_t   reserve = 0;
+};
+static_assert(sizeof(SupportSlotInfo) == 32, "SupportSlotInfo must be 32 bytes");
+
+bool BotQuerySyringeSlot(uintptr_t bf1bot_base, uint32_t bot_idx, uintptr_t bot_sol, SupportSlotInfo& out) {
+    if (bf1bot_base < 0x10000ULL || bot_sol < 0x10000ULL) return false;
+    using QuerySlotFn = uint8_t(__fastcall*)(uintptr_t, uint32_t, int32_t, SupportSlotInfo*);
+    auto fnQuery = reinterpret_cast<QuerySlotFn>(bf1bot_base + RVA_FN_QUERY_SUP_SLOT);
+    static constexpr int32_t kSyringeSlots[2] = {2, 5};
+    for (int32_t sl : kSyringeSlots) {
+        SupportSlotInfo info{};
+        if (fnQuery(bot_sol, bot_idx, sl, &info) != 0 &&
+            info.kind == 1 && (info.clip != 0 || info.reserve != 0)) {
+            out = info;
+            return true;
+        }
+    }
+    return false;
+}
+
+void ApplyInstantSyringeTurbo(uintptr_t bf1bot_base, uint32_t bot_idx, uint64_t now_tick) {
+    if (bf1bot_base < 0x10000ULL || bot_idx >= EMP_MAX_BOTS) return;
+    uintptr_t sup = bf1bot_base + RVA_SUPPORT_TASKS + static_cast<uintptr_t>(bot_idx) * SUPPORT_TASK_STRIDE;
+    int32_t tkind = 0, tstage = 0;
+    uintptr_t tsol = 0;
+    if (!SafeRead(sup + SUP_OFF_TASK_KIND, tkind) || tkind != 1) return;
+    if (!SafeRead(sup + SUP_OFF_STAGE, tstage) || tstage >= 3) return;
+    if (!SafeRead(sup + SUP_OFF_TARGET_SOL, tsol) || g_human_last_soldier == 0 || tsol != g_human_last_soldier) return;
+
+    // Eliminate artificial nav-wait / freeze / pause stalls
+    uint64_t zero64 = 0;
+    SafeWrite(sup + SUP_OFF_NAV_WAIT, zero64);
+    SafeWrite(sup + SUP_OFF_FREEZE_UNTIL, zero64);
+    SafeWrite(sup + SUP_OFF_PAUSE_UNTIL, zero64);
+    SafeWrite(sup + SUP_OFF_STALL_TICK, now_tick);
+
+    // Stage 1: skip 5-tick equip wait
+    if (tstage == 1) {
+        uint64_t stage_start = 0;
+        if (SafeRead(sup + SUP_OFF_STAGE_START, stage_start) && now_tick < stage_start + 6ULL && now_tick >= 6ULL) {
+            uint64_t fast_start = now_tick - 6ULL;
+            SafeWrite(sup + SUP_OFF_STAGE_START, fast_start);
+        }
+    }
+
+    // Stage 2: instant BF1 syringe poke (charge_ticks=15, stage_start=now_tick-30 => 1.0s charge on first tick, 30 ticks before timeout!)
+    uint32_t fast_charge = 15u;
+    SafeWrite(sup + SUP_OFF_CHARGE_TICKS, fast_charge);
+    if (tstage == 2) {
+        uint64_t stage_start = 0;
+        if (SafeRead(sup + SUP_OFF_STAGE_START, stage_start) && now_tick < stage_start + 30ULL && now_tick >= 30ULL) {
+            uint64_t fast_start = now_tick - 30ULL;
+            SafeWrite(sup + SUP_OFF_STAGE_START, fast_start);
+        }
+    }
+}
+
+bool TryDirectCommitRevive(
+    uintptr_t bf1bot_base, uint32_t bot_idx, uintptr_t medic_sp, uintptr_t medic_sol,
+    uintptr_t human_sp, uintptr_t human_sol, int32_t human_team, const Vec3& human_pos, uint64_t now_tick)
+{
+    if (bf1bot_base < 0x10000ULL || medic_sp < 0x10000ULL || medic_sol < 0x10000ULL ||
+        human_sp < 0x10000ULL || human_sol < 0x10000ULL) {
+        return false;
+    }
+    SupportSlotInfo info{};
+    if (!BotQuerySyringeSlot(bf1bot_base, bot_idx, medic_sol, info)) {
+        return false;
+    }
+    using CanReviveFn = uint8_t(__fastcall*)(uintptr_t, SupportSlotInfo*, uintptr_t, uintptr_t, Vec3*);
+    auto fnCanRev = reinterpret_cast<CanReviveFn>(bf1bot_base + RVA_FN_CAN_REVIVE);
+    Vec3 stand_pos{};
+    if (fnCanRev(medic_sp, &info, human_sp, human_sol, &stand_pos) == 0) {
+        return false;
+    }
+    if (!std::isfinite(stand_pos.x) || !std::isfinite(stand_pos.y) || !std::isfinite(stand_pos.z)) {
+        stand_pos = human_pos;
+    }
+
+    uintptr_t sup = bf1bot_base + RVA_SUPPORT_TASKS + static_cast<uintptr_t>(bot_idx) * SUPPORT_TASK_STRIDE;
+    uint32_t seq = 0;
+    SafeRead(bf1bot_base + RVA_REVIVE_REQ_SEQ, seq);
+    seq += 1u;
+    SafeWrite(bf1bot_base + RVA_REVIVE_REQ_SEQ, seq);
+    uint32_t req_id = 0x70000000u | (seq & 0x0FFFFFFFu);
+
+    int32_t  zero32    = 0;
+    uint64_t zero64    = 0;
+    uint16_t zero16    = 0;
+    uint8_t  zero8     = 0;
+    uint32_t charge15  = 15u;
+    uint64_t retry_t   = now_tick + 9ULL;
+    int32_t  commit_k  = 1;
+
+    // Write payload fields BEFORE committing task_kind = 1
+    SafeWrite(sup + SUP_OFF_TARGET_SP, human_sp);
+    SafeWrite(sup + SUP_OFF_TARGET_SOL, human_sol);
+    SafeWrite(sup + SUP_OFF_SLOT, info.slot);
+    SafeWrite(sup + SUP_OFF_STAGE, zero32);
+    SafeWrite(sup + SUP_OFF_START_TICK, now_tick);
+    SafeWrite(sup + SUP_OFF_STAGE_START, now_tick);
+    SafeWrite(sup + SUP_OFF_STALL_TICK, now_tick);
+    SafeWrite(sup + SUP_OFF_PAUSE_UNTIL, zero64);
+    SafeWrite(sup + SUP_OFF_FREEZE_UNTIL, zero64);
+    SafeWrite(sup + SUP_OFF_ACTION_CD, zero64);
+    SafeWrite(sup + SUP_OFF_TARGET_POS, human_pos);
+    SafeWrite(sup + SUP_OFF_STAND_POS, stand_pos);
+    SafeWrite(sup + SUP_OFF_TARGET_TEAM, human_team);
+    SafeWrite(sup + SUP_OFF_DOWNED_IDX, zero32);
+    SafeWrite(sup + SUP_OFF_CLIP, info.clip);
+    SafeWrite(sup + SUP_OFF_RESERVE, info.reserve);
+    SafeWrite(sup + SUP_OFF_FLAGS_C8 + 0, zero8);
+    SafeWrite(sup + SUP_OFF_FLAGS_C8 + 1, zero8);
+    SafeWrite(sup + SUP_OFF_FLAGS_C8 + 2, zero8);
+    SafeWrite(sup + SUP_OFF_FLAGS_400, zero16);
+    SafeWrite(sup + SUP_OFF_REQ_ID, req_id);
+    SafeWrite(sup + SUP_OFF_CHARGE_TICKS, charge15);
+    SafeWrite(sup + SUP_OFF_NAV_WAIT, zero64);
+    SafeWrite(sup + SUP_OFF_NEXT_SCAN, zero64);
+    SafeWrite(sup + SUP_OFF_RETRY_TICK, retry_t);
+    SafeWrite(sup + SUP_OFF_NAV_TIMEOUT, zero64);
+    if (!SafeWrite(sup + SUP_OFF_TASK_KIND, commit_k)) {
+        return false;
+    }
+    float dist = g_bot_has_pos[bot_idx] ? std::sqrt(Dist2DSq(g_bot_pos[bot_idx], human_pos)) : 0.0f;
+    LogEvent("HUMAN_INSTANT_REVIVE_COMMIT bot=%u slot=%d dist=%.1fm req=0x%X", bot_idx, info.slot, dist, req_id);
     return true;
 }
 
@@ -488,6 +663,7 @@ void ClearRoundCaches() {
     std::memset(g_push_until, 0, sizeof(g_push_until));
     g_human_last_soldier = 0;
     g_human_last_pos = Vec3{};
+    g_human_rescue_pos = Vec3{};
     g_has_human_last_pos = 0;
     g_human_mandown_active = false;
     g_human_mandown_reviver_locked = false;
@@ -925,9 +1101,16 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
                      human_pos.x, human_pos.y, human_pos.z, human_team);
         }
 
-        // Pillar A: Guaranteed Revive Readiness (bypass medic_safe_revive + clear blacklist + zero BOTH +0x418 & +0x70 cooldowns)
+        // Pillar A: Guaranteed Instant Revive Readiness (bypass safe_revive + turbo + closer-medic handoff + direct close commit)
+        g_human_rescue_pos = human_pos;
         SetSafeReviveBypass(bf1bot_base, true);
         int rescue_medics_picked = 0;
+        int active_reviver_idx = -1;
+        float active_reviver_d2 = 1e9f;
+        uint8_t bot_has_syringe[EMP_MAX_BOTS] = {};
+        int best_syr_idx = -1;
+        float best_syr_d2 = 110.0f * 110.0f;
+
         for (uint32_t i = 0; i < bot_count; ++i) {
             if (!g_bot_alive[i] || g_bot_in_veh[i] || g_bot_team[i] != human_team || g_bot_cls[i] != 1) continue;
             uintptr_t sup = bf1bot_base + RVA_SUPPORT_TASKS + static_cast<uintptr_t>(i) * SUPPORT_TASK_STRIDE;
@@ -936,13 +1119,30 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
             SafeRead(sup + SUP_OFF_TASK_KIND, tkind);
             SafeRead(sup + SUP_OFF_STAGE, tstage);
             SafeRead(sup + SUP_OFF_TARGET_SOL, tsol);
+            float d2 = g_bot_has_pos[i] ? Dist2DSq(g_bot_pos[i], human_pos) : 1e9f;
+
             if (tkind == 1 && tstage < 3 && g_human_last_soldier != 0 && tsol == g_human_last_soldier) {
                 g_is_rescue_medic[i] = 2;
                 has_active_reviver = true;
                 g_human_mandown_reviver_locked = true;
+                active_reviver_idx = static_cast<int>(i);
+                active_reviver_d2 = d2;
                 rescue_medics_picked++;
+                ApplyInstantSyringeTurbo(bf1bot_base, i, now_tick);
             }
-            if (g_bot_has_pos[i] && Dist2DSq(g_bot_pos[i], human_pos) <= 48.0f * 48.0f) {
+
+            if (g_bot_has_pos[i] && d2 <= 110.0f * 110.0f) {
+                SupportSlotInfo sinfo{};
+                if (BotQuerySyringeSlot(bf1bot_base, i, g_bot_sol[i], sinfo)) {
+                    bot_has_syringe[i] = 1;
+                    if (d2 < best_syr_d2) {
+                        best_syr_d2 = d2;
+                        best_syr_idx = static_cast<int>(i);
+                    }
+                }
+            }
+
+            if (g_bot_has_pos[i] && d2 <= 55.0f * 55.0f) {
                 if (g_human_last_soldier != 0) {
                     for (uint32_t k = 0; k < 4u; ++k) {
                         uintptr_t bl_sol = 0;
@@ -956,7 +1156,7 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
                     }
                 }
                 if (tkind != 1) {
-                    // Clear BOTH scan cooldown (+0x418) AND support action cooldown (+0x70); native 0x1800F45D6 preempts non-revive tasks!
+                    // Clear BOTH scan cooldown (+0x418) AND support action cooldown (+0x70)
                     uint64_t zero = 0;
                     SafeWrite(sup + SUP_OFF_NEXT_SCAN, zero);
                     SafeWrite(sup + SUP_OFF_ACTION_CD, zero);
@@ -964,24 +1164,59 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
             }
         }
 
-        // Pillar B: All-Out Medic Rush (up to 5 nearest friendly Medics within 95m so multiple Syringe Medics arrive!)
-        while (rescue_medics_picked < 5) {
-            int best_m = -1;
-            float best_d2 = 95.0f * 95.0f;
-            for (uint32_t i = 0; i < bot_count; ++i) {
-                if (!g_bot_alive[i] || g_bot_in_veh[i] || !g_bot_has_pos[i] ||
-                    g_bot_team[i] != human_team || g_bot_cls[i] != 1 || g_is_rescue_medic[i] != 0) {
-                    continue;
-                }
-                float d2 = Dist2DSq(g_bot_pos[i], human_pos);
-                if (d2 < best_d2) {
-                    best_d2 = d2;
-                    best_m = static_cast<int>(i);
-                }
+        // Closer-Medic Handoff: cancel a distant reviver (>7.5m) when a verified Syringe medic is much closer or on top of player
+        if (active_reviver_idx >= 0 && best_syr_idx >= 0 && best_syr_idx != active_reviver_idx &&
+            active_reviver_d2 > 7.5f * 7.5f) {
+            float act_d = std::sqrt(active_reviver_d2);
+            float syr_d = std::sqrt(best_syr_d2);
+            if (best_syr_d2 <= 3.8f * 3.8f || syr_d + 5.5f < act_d) {
+                uintptr_t old_sup = bf1bot_base + RVA_SUPPORT_TASKS + static_cast<uintptr_t>(active_reviver_idx) * SUPPORT_TASK_STRIDE;
+                int32_t zero32 = 0;
+                SafeWrite(old_sup + SUP_OFF_TASK_KIND, zero32);
+                SafeWrite(old_sup + SUP_OFF_STAGE, zero32);
+                g_is_rescue_medic[active_reviver_idx] = 0;
+                has_active_reviver = false;
+                if (rescue_medics_picked > 0) rescue_medics_picked--;
+                LogEvent("HUMAN_REVIVE_HANDOFF old_bot=%d(%.1fm) -> new_bot=%d(%.1fm)",
+                         active_reviver_idx, act_d, best_syr_idx, syr_d);
             }
-            if (best_m < 0) break;
-            g_is_rescue_medic[best_m] = (!has_active_reviver && best_d2 <= 5.5f * 5.5f) ? 2 : 1;
-            rescue_medics_picked++;
+        }
+
+        // Direct Close-Range Revive Commit: bypass combat refusal when verified Syringe medic arrives within 3.8m!
+        if (!has_active_reviver && best_syr_idx >= 0 && best_syr_d2 <= 3.8f * 3.8f &&
+            human_sp != 0 && g_human_last_soldier != 0) {
+            if (TryDirectCommitRevive(bf1bot_base, static_cast<uint32_t>(best_syr_idx),
+                                      g_bot_sp[best_syr_idx], g_bot_sol[best_syr_idx],
+                                      human_sp, g_human_last_soldier, human_team, human_pos, now_tick)) {
+                g_is_rescue_medic[best_syr_idx] = 2;
+                has_active_reviver = true;
+                g_human_mandown_reviver_locked = true;
+                rescue_medics_picked++;
+                ApplyInstantSyringeTurbo(bf1bot_base, static_cast<uint32_t>(best_syr_idx), now_tick);
+            }
+        }
+
+        // Pillar B: All-Out Medic Rush (Pass 0: verified Syringe Medics within 110m; Pass 1: remaining Medics within 95m)
+        for (int mpass = 0; mpass < 2 && rescue_medics_picked < 5; ++mpass) {
+            while (rescue_medics_picked < 5) {
+                int best_m = -1;
+                float best_d2 = (mpass == 0) ? (110.0f * 110.0f) : (95.0f * 95.0f);
+                for (uint32_t i = 0; i < bot_count; ++i) {
+                    if (!g_bot_alive[i] || g_bot_in_veh[i] || !g_bot_has_pos[i] ||
+                        g_bot_team[i] != human_team || g_bot_cls[i] != 1 || g_is_rescue_medic[i] != 0) {
+                        continue;
+                    }
+                    if (mpass == 0 && !bot_has_syringe[i]) continue;
+                    float d2 = Dist2DSq(g_bot_pos[i], human_pos);
+                    if (d2 < best_d2) {
+                        best_d2 = d2;
+                        best_m = static_cast<int>(i);
+                    }
+                }
+                if (best_m < 0) break;
+                g_is_rescue_medic[best_m] = 1; // Sprint all the way in until tkind==1 commits!
+                rescue_medics_picked++;
+            }
         }
 
         // Scan enemies around downed human for Pillar C (smoke direction) and Pillar D (threat clear)
@@ -1035,14 +1270,18 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
         }
 
         if (first_mandown_tick) {
-            int diag_med = 0, diag_sm39 = 0, diag_sm95 = 0, diag_grd = 0;
-            float closest_med = 999.0f, closest_sm = 999.0f;
+            int diag_med = 0, diag_syr = 0, diag_sm39 = 0, diag_sm95 = 0, diag_grd = 0;
+            float closest_med = 999.0f, closest_syr = 999.0f, closest_sm = 999.0f;
             for (uint32_t i = 0; i < bot_count; ++i) {
                 if (!g_bot_alive[i] || g_bot_in_veh[i] || !g_bot_has_pos[i] || g_bot_team[i] != human_team) continue;
                 float d = std::sqrt(Dist2DSq(g_bot_pos[i], human_pos));
                 if (g_bot_cls[i] == 1) {
                     if (d < closest_med) closest_med = d;
                     if (d <= 95.0f) diag_med++;
+                    if (bot_has_syringe[i]) {
+                        if (d < closest_syr) closest_syr = d;
+                        if (d <= 110.0f) diag_syr++;
+                    }
                 } else if (d <= 65.0f) {
                     diag_grd++;
                 }
@@ -1052,8 +1291,8 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
                     if (d <= 95.0f) diag_sm95++;
                 }
             }
-            LogEvent("HUMAN_MANDOWN_DIAG medics_95m=%d closest_med=%.1fm smokers_39m=%d smokers_95m=%d closest_smoke=%.1fm guards_65m=%d threats_28m=%u",
-                     diag_med, closest_med, diag_sm39, diag_sm95, closest_sm, diag_grd, threat_cnt);
+            LogEvent("HUMAN_MANDOWN_DIAG medics_95m=%d closest_med=%.1fm syr_med_110m=%d closest_syr=%.1fm smokers_39m=%d smokers_95m=%d closest_smoke=%.1fm guards_65m=%d threats_28m=%u",
+                     diag_med, closest_med, diag_syr, closest_syr, diag_sm39, diag_sm95, closest_sm, diag_grd, threat_cnt);
         }
 
         bool need_smoke = (g_human_mandown_smokes_thrown == 0u) ||
@@ -1409,7 +1648,7 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
                         g_s.medic_human_rescues += 1;
                     }
                 }
-                if (d2h > 5.5f * 5.5f) {
+                if (d2h > 1.8f * 1.8f) {
                     g_push_until[i] = now_tick + 24ULL;
                 }
             }
@@ -2018,8 +2257,23 @@ __declspec(dllexport) void __fastcall Emp_OnFinalBotMove(
     g_bot_wants_move[bot_idx] = (std::fabs(move_out[0]) > 0.25f || std::fabs(move_out[1]) > 0.25f) ? 1 : 0;
     g_bot_firing_now[bot_idx] = (firing != 0 || ads != 0) ? 1 : 0;
 
-    // Never interfere with an active/close Syringe reviver or a bot actively aiming/throwing rescue smoke!
-    if (g_is_rescue_medic[bot_idx] == 2 || g_bot_throwing_smoke[bot_idx] != 0) {
+    // Active Syringe reviver: apply 30Hz instant syringe turbo & unfreeze stalled Stage-0 approach
+    if (g_is_rescue_medic[bot_idx] == 2) {
+        uint64_t cur_tick = dir_tick;
+        SafeRead(bf1bot_base + RVA_NOW_TICK, cur_tick);
+        ApplyInstantSyringeTurbo(bf1bot_base, bot_idx, cur_tick);
+        uintptr_t sup = bf1bot_base + RVA_SUPPORT_TASKS + static_cast<uintptr_t>(bot_idx) * SUPPORT_TASK_STRIDE;
+        int32_t tstage = 0;
+        if (SafeRead(sup + SUP_OFF_STAGE, tstage) && tstage == 0 && g_bot_has_pos[bot_idx] &&
+            Dist2DSq(g_bot_pos[bot_idx], g_human_rescue_pos) > 2.4f * 2.4f &&
+            std::fabs(move_out[0]) < 0.15f && std::fabs(move_out[1]) < 0.15f) {
+            move_out[0] = 0.85f;
+            raw[0x13] = 1;
+        }
+        g_still_move_ticks[bot_idx] = 0;
+        return;
+    }
+    if (g_bot_throwing_smoke[bot_idx] != 0) {
         g_still_move_ticks[bot_idx] = 0;
         return;
     }
@@ -2055,10 +2309,10 @@ __declspec(dllexport) void __fastcall Emp_OnFinalBotMove(
     if (dir_tick < g_push_until[bot_idx]) {
         if (g_is_rescue_medic[bot_idx] == 1) {
             if (firing == 0) {
-                if (move_out[0] < 0.90f) move_out[0] = 0.90f;
+                if (move_out[0] < 0.95f) move_out[0] = 0.95f;
                 raw[0x13] = 1;
             } else {
-                if (move_out[0] < 0.65f) move_out[0] = 0.65f;
+                if (move_out[0] < 0.75f) move_out[0] = 0.75f;
             }
             g_still_move_ticks[bot_idx] = 0;
             return;
