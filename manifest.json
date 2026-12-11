@@ -1,7 +1,7 @@
 {
   "name": "BF1-Emperor-AI",
   "displayName": "BF1 Emperor AI (战地 1 帝皇战术 AI 增强模组)",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "abiVersion": 3,
   "targetBinary": "bf1bot.dll",
   "expectedBf1BotDllSha256": "4516018D57128B9F563F332DD0148BAFB064581558170DB6907C097C8C10285E",

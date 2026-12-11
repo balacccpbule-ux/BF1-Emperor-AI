@@ -52,6 +52,7 @@ constexpr size_t    SUPPORT_TASK_STRIDE    = 0x478;
 constexpr size_t    SUP_OFF_TARGET_SOL     = 0x10; // uintptr_t
 constexpr size_t    SUP_OFF_TASK_KIND      = 0x18; // int32_t (1 = REVIVE)
 constexpr size_t    SUP_OFF_STAGE          = 0x20; // int32_t (< 3 active)
+constexpr size_t    SUP_OFF_ACTION_CD      = 0x70; // uint64_t second support/revive scan cooldown (0x1800F41A1)
 constexpr size_t    SUP_OFF_NEXT_SCAN      = 0x418; // uint64_t
 constexpr size_t    SUP_OFF_BL_SOL_BASE    = 0x430; // uintptr_t[4]
 constexpr size_t    SUP_OFF_BL_EXP_BASE    = 0x450; // uint64_t[4]
@@ -65,10 +66,14 @@ constexpr uintptr_t RVA_SLOT_SAFE_REVIVE   = 0x28B9E8; // uint64_t cave_va (medi
 constexpr size_t    BOT_NAV_STRIDE         = 0x15A8;
 constexpr size_t    NAV_OFF_SEARCH_STARTED = 0x08;
 constexpr size_t    NAV_OFF_GOAL_IDX       = 0x28;
+constexpr size_t    NAV_OFF_PATH_CNT_IDX   = 0x2C;   // uint64_t (int32 path_cnt + int32 path_idx)
 constexpr size_t    NAV_OFF_TPOS_X         = 0xF34;
 constexpr size_t    NAV_OFF_TPOS_Y         = 0xF38;
 constexpr size_t    NAV_OFF_TPOS_Z         = 0xF3C;
+constexpr size_t    NAV_OFF_REPLAN_FLAG    = 0xF4C;  // uint32_t
 constexpr size_t    NAV_OFF_NEXT_REPLAN    = 0xF50;
+constexpr size_t    NAV_OFF_IN_GOAL_CORE   = 0x1000; // uint8_t
+constexpr size_t    NAV_OFF_GARRISON_HOLD  = 0x15A4; // uint8_t
 
 // Verified BF1OFFLINE.exe offsets
 constexpr uintptr_t BF1_RVA_CTX            = 0x39C92E0;
@@ -130,6 +135,7 @@ uint8_t   g_is_rescue_medic[EMP_MAX_BOTS]    = {}; // 0=none, 1=rushing medic, 2
 uint8_t   g_is_rescue_guard[EMP_MAX_BOTS]    = {}; // 0=none, 1=threat hunter, 2=close shield/perimeter
 Vec3      g_rescue_guard_pt[EMP_MAX_BOTS]    = {};
 uint8_t   g_bot_throwing_smoke[EMP_MAX_BOTS] = {};
+uint8_t   g_rescue_path_set[EMP_MAX_BOTS]    = {};
 uint64_t  g_bot_last_rescue_smoke_tick[EMP_MAX_BOTS] = {};
 uint64_t  g_bot_last_guard_nav_tick[EMP_MAX_BOTS]    = {};
 uint64_t  g_last_goal_switch_tick[EMP_MAX_BOTS] = {};
@@ -163,6 +169,7 @@ uintptr_t g_human_last_soldier                  = 0;
 Vec3      g_human_last_pos{};
 uint8_t   g_has_human_last_pos                  = 0;
 bool      g_human_mandown_active                = false;
+bool      g_human_mandown_reviver_locked        = false;
 uint64_t  g_human_mandown_start_tick            = 0;
 uint32_t  g_human_mandown_smokes_thrown         = 0;
 uint64_t  g_human_last_smoke_tick               = 0;
@@ -288,7 +295,9 @@ Vec3 ComputeDispersedSlot(const Vec3& center, uint32_t bot_idx, uint32_t salt, f
     };
 }
 
-bool WriteBotTargetPos(uintptr_t bf1bot_base, uint32_t bot_idx, const Vec3& tgt, bool force_replan) {
+bool WriteBotTargetPos(
+    uintptr_t bf1bot_base, uint32_t bot_idx, const Vec3& tgt, bool force_replan, bool clear_path = false)
+{
     if (!std::isfinite(tgt.x) || !std::isfinite(tgt.y) || !std::isfinite(tgt.z)) return false;
     uintptr_t nav = bf1bot_base + RVA_BOT_NAV_BASE + static_cast<uintptr_t>(bot_idx) * BOT_NAV_STRIDE;
     uint8_t search_started = 1;
@@ -298,7 +307,17 @@ bool WriteBotTargetPos(uintptr_t bf1bot_base, uint32_t bot_idx, const Vec3& tgt,
     SafeWrite(nav + NAV_OFF_TPOS_X, tgt.x);
     SafeWrite(nav + NAV_OFF_TPOS_Y, tgt.y);
     SafeWrite(nav + NAV_OFF_TPOS_Z, tgt.z);
-    if (force_replan) {
+    if (clear_path) {
+        // Clear cached path_cnt/path_idx & hold flags so bf1bot.dll 0x1800E5C02 immediately runs fresh A* to tgt!
+        uint64_t zero64 = 0;
+        uint32_t zero32 = 0;
+        uint8_t  zero8  = 0;
+        SafeWrite(nav + NAV_OFF_PATH_CNT_IDX, zero64);
+        SafeWrite(nav + NAV_OFF_REPLAN_FLAG, zero32);
+        SafeWrite(nav + NAV_OFF_IN_GOAL_CORE, zero8);
+        SafeWrite(nav + NAV_OFF_GARRISON_HOLD, zero8);
+        SafeWrite(nav + NAV_OFF_NEXT_REPLAN, zero64);
+    } else if (force_replan) {
         uint64_t zero = 0;
         SafeWrite(nav + NAV_OFF_NEXT_REPLAN, zero);
     }
@@ -307,7 +326,7 @@ bool WriteBotTargetPos(uintptr_t bf1bot_base, uint32_t bot_idx, const Vec3& tgt,
 
 bool WriteBotTargetPosIfChanged(
     uintptr_t bf1bot_base, uint32_t bot_idx, const Vec3& cur_tpos, const Vec3& tgt,
-    float min_diff_m, bool force_replan)
+    float min_diff_m, bool force_replan, bool clear_path = false)
 {
     if (std::isfinite(cur_tpos.x) && std::isfinite(cur_tpos.z) &&
         (cur_tpos.x != 0.0f || cur_tpos.z != 0.0f)) {
@@ -315,7 +334,7 @@ bool WriteBotTargetPosIfChanged(
             return false; // Avoid 10Hz waypoint jitter ("东张西望")
         }
     }
-    return WriteBotTargetPos(bf1bot_base, bot_idx, tgt, force_replan);
+    return WriteBotTargetPos(bf1bot_base, bot_idx, tgt, force_replan, clear_path);
 }
 
 void PushDeathBeacon(int32_t team, const Vec3& pos, uint64_t now_tick) {
@@ -387,12 +406,16 @@ bool BotHasSmokeGrenadeWithAmmo(uintptr_t bf1bot_base, uint32_t bot_idx, uintptr
     uintptr_t gslot = bf1bot_base + RVA_GRENADE_STATE + static_cast<uintptr_t>(bot_idx) * GRENADE_STATE_STRIDE;
     uintptr_t slot_sol = 0, slot_wep = 0;
     int32_t slot_state = -1, prev_clip = 0, prev_res = 0;
+    uint8_t thrown_flag = 1;
     if (!SafeRead(gslot + GREN_OFF_SOLDIER, slot_sol) || slot_sol != bot_sol) return false;
-    if (!SafeRead(gslot + GREN_OFF_WEAPON, slot_wep) || slot_wep < 0x10000ULL) return false;
     if (!SafeRead(gslot + GREN_OFF_STATE, slot_state) || slot_state != 0) return false;
+    if (!SafeRead(gslot + GREN_OFF_WEAPON, slot_wep)) return false;
     if (!SafeRead(gslot + GREN_OFF_PREV_CLIP, prev_clip)) return false;
     if (!SafeRead(gslot + GREN_OFF_PREV_RESERVE, prev_res)) return false;
-    return (prev_clip > 0 || prev_res > 0);
+    if (!SafeRead(gslot + GREN_OFF_THROWN_FLAG, thrown_flag)) return false;
+    // Accept either verified ammo > 0 OR freshly-spawned sentinel (-2, -2, thrown_flag == 0)
+    if (slot_wep >= 0x10000ULL && (prev_clip > 0 || prev_res > 0)) return true;
+    return (prev_clip == -2 && prev_res == -2 && thrown_flag == 0);
 }
 
 bool TriggerSmokeThrowAt(
@@ -433,6 +456,7 @@ void ClearRoundCaches() {
     std::memset(g_is_rescue_guard, 0, sizeof(g_is_rescue_guard));
     std::fill_n(g_rescue_guard_pt, EMP_MAX_BOTS, Vec3{});
     std::memset(g_bot_throwing_smoke, 0, sizeof(g_bot_throwing_smoke));
+    std::memset(g_rescue_path_set, 0, sizeof(g_rescue_path_set));
     std::memset(g_bot_last_rescue_smoke_tick, 0, sizeof(g_bot_last_rescue_smoke_tick));
     std::memset(g_bot_last_guard_nav_tick, 0, sizeof(g_bot_last_guard_nav_tick));
     std::memset(g_last_goal_switch_tick, 0, sizeof(g_last_goal_switch_tick));
@@ -466,6 +490,7 @@ void ClearRoundCaches() {
     g_human_last_pos = Vec3{};
     g_has_human_last_pos = 0;
     g_human_mandown_active = false;
+    g_human_mandown_reviver_locked = false;
     g_human_mandown_start_tick = 0;
     g_human_mandown_smokes_thrown = 0;
     g_human_last_smoke_tick = 0;
@@ -876,21 +901,31 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
     bool has_active_reviver = false;
     if (!(human_valid && human_is_mandown && (human_team == 1 || human_team == 2))) {
         if (g_human_mandown_active) {
-            LogEvent("HUMAN_MANDOWN_END smokes=%u", g_human_mandown_smokes_thrown);
+            uint64_t dur = (now_tick >= g_human_mandown_start_tick) ? (now_tick - g_human_mandown_start_tick) : 0ULL;
+            LogEvent("HUMAN_MANDOWN_END dur_ticks=%llu smokes=%u reviver_locked=%d",
+                     static_cast<unsigned long long>(dur),
+                     g_human_mandown_smokes_thrown,
+                     g_human_mandown_reviver_locked ? 1 : 0);
             g_human_mandown_active = false;
+            g_human_mandown_reviver_locked = false;
+            std::memset(g_rescue_path_set, 0, sizeof(g_rescue_path_set));
         }
         SetSafeReviveBypass(bf1bot_base, false);
     } else {
+        bool first_mandown_tick = false;
         if (!g_human_mandown_active) {
+            first_mandown_tick = true;
             g_human_mandown_active = true;
+            g_human_mandown_reviver_locked = false;
             g_human_mandown_start_tick = now_tick;
             g_human_mandown_smokes_thrown = 0;
             g_human_last_smoke_tick = 0;
+            std::memset(g_rescue_path_set, 0, sizeof(g_rescue_path_set));
             LogEvent("HUMAN_MANDOWN_START pos=(%.1f,%.1f,%.1f) team=%d",
                      human_pos.x, human_pos.y, human_pos.z, human_team);
         }
 
-        // Pillar A: Guaranteed Revive Readiness (bypass medic_safe_revive + clear blacklist + zero next_scan_tick)
+        // Pillar A: Guaranteed Revive Readiness (bypass medic_safe_revive + clear blacklist + zero BOTH +0x418 & +0x70 cooldowns)
         SetSafeReviveBypass(bf1bot_base, true);
         int rescue_medics_picked = 0;
         for (uint32_t i = 0; i < bot_count; ++i) {
@@ -904,9 +939,10 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
             if (tkind == 1 && tstage < 3 && g_human_last_soldier != 0 && tsol == g_human_last_soldier) {
                 g_is_rescue_medic[i] = 2;
                 has_active_reviver = true;
+                g_human_mandown_reviver_locked = true;
                 rescue_medics_picked++;
             }
-            if (g_bot_has_pos[i] && Dist2DSq(g_bot_pos[i], human_pos) <= 45.0f * 45.0f) {
+            if (g_bot_has_pos[i] && Dist2DSq(g_bot_pos[i], human_pos) <= 48.0f * 48.0f) {
                 if (g_human_last_soldier != 0) {
                     for (uint32_t k = 0; k < 4u; ++k) {
                         uintptr_t bl_sol = 0;
@@ -919,17 +955,19 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
                         }
                     }
                 }
-                if (tkind == 0) {
+                if (tkind != 1) {
+                    // Clear BOTH scan cooldown (+0x418) AND support action cooldown (+0x70); native 0x1800F45D6 preempts non-revive tasks!
                     uint64_t zero = 0;
                     SafeWrite(sup + SUP_OFF_NEXT_SCAN, zero);
+                    SafeWrite(sup + SUP_OFF_ACTION_CD, zero);
                 }
             }
         }
 
-        // Pillar B: All-Out Medic Rush (up to 3 nearest friendly Medics within 85m)
-        while (rescue_medics_picked < 3) {
+        // Pillar B: All-Out Medic Rush (up to 5 nearest friendly Medics within 95m so multiple Syringe Medics arrive!)
+        while (rescue_medics_picked < 5) {
             int best_m = -1;
-            float best_d2 = 85.0f * 85.0f;
+            float best_d2 = 95.0f * 95.0f;
             for (uint32_t i = 0; i < bot_count; ++i) {
                 if (!g_bot_alive[i] || g_bot_in_veh[i] || !g_bot_has_pos[i] ||
                     g_bot_team[i] != human_team || g_bot_cls[i] != 1 || g_is_rescue_medic[i] != 0) {
@@ -942,7 +980,7 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
                 }
             }
             if (best_m < 0) break;
-            g_is_rescue_medic[best_m] = (best_d2 <= 5.5f * 5.5f) ? 2 : 1;
+            g_is_rescue_medic[best_m] = (!has_active_reviver && best_d2 <= 5.5f * 5.5f) ? 2 : 1;
             rescue_medics_picked++;
         }
 
@@ -962,7 +1000,6 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
                 has_near_enemy = true;
             }
             if (d2 <= 28.0f * 28.0f) {
-                // Keep closest 8 threats sorted ascending by distance
                 uint32_t pos_ins = threat_cnt;
                 if (threat_cnt < 8u) {
                     threat_cnt++;
@@ -981,7 +1018,7 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
             }
         }
 
-        // Pillar C: Tactical Smoke Screen (strictly verified Smoke Grenade carriers with ammo!)
+        // Pillar C: Tactical Smoke Screen (3.5m..39.0m direct throw, or pull up to 2 smoke-carriers from 95m!)
         Vec3 smoke_pos = human_pos;
         float ex = 1.0f, ez = 0.0f;
         if (has_near_enemy && nearest_enemy_d2 > 4.0f * 4.0f) {
@@ -997,10 +1034,33 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
             smoke_pos.z +=  ex * lat;
         }
 
+        if (first_mandown_tick) {
+            int diag_med = 0, diag_sm39 = 0, diag_sm95 = 0, diag_grd = 0;
+            float closest_med = 999.0f, closest_sm = 999.0f;
+            for (uint32_t i = 0; i < bot_count; ++i) {
+                if (!g_bot_alive[i] || g_bot_in_veh[i] || !g_bot_has_pos[i] || g_bot_team[i] != human_team) continue;
+                float d = std::sqrt(Dist2DSq(g_bot_pos[i], human_pos));
+                if (g_bot_cls[i] == 1) {
+                    if (d < closest_med) closest_med = d;
+                    if (d <= 95.0f) diag_med++;
+                } else if (d <= 65.0f) {
+                    diag_grd++;
+                }
+                if (BotHasSmokeGrenadeWithAmmo(bf1bot_base, i, g_bot_sol[i])) {
+                    if (d < closest_sm) closest_sm = d;
+                    if (d <= 39.0f) diag_sm39++;
+                    if (d <= 95.0f) diag_sm95++;
+                }
+            }
+            LogEvent("HUMAN_MANDOWN_DIAG medics_95m=%d closest_med=%.1fm smokers_39m=%d smokers_95m=%d closest_smoke=%.1fm guards_65m=%d threats_28m=%u",
+                     diag_med, closest_med, diag_sm39, diag_sm95, closest_sm, diag_grd, threat_cnt);
+        }
+
         bool need_smoke = (g_human_mandown_smokes_thrown == 0u) ||
                           (g_human_mandown_smokes_thrown == 1u && now_tick >= g_human_last_smoke_tick + 45ULL) ||
                           (g_human_mandown_smokes_thrown == 2u && now_tick >= g_human_last_smoke_tick + 180ULL);
-        int pull_smoker_idx = -1;
+        int pull_smokers[2] = {-1, -1};
+        int pull_smoker_cnt = 0;
         if (need_smoke) {
             int best_smoker = -1;
             float best_score = 1e9f;
@@ -1012,7 +1072,7 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
                     continue;
                 }
                 float d2 = Dist2DSq(g_bot_pos[i], smoke_pos);
-                if (d2 < 5.0f * 5.0f || d2 > 34.0f * 34.0f) continue;
+                if (d2 < 3.5f * 3.5f || d2 > 39.0f * 39.0f) continue;
                 if (!BotHasSmokeGrenadeWithAmmo(bf1bot_base, i, g_bot_sol[i])) continue;
                 float dist = std::sqrt(d2);
                 float sc = dist + ((g_bot_cls[i] == 1) ? 8.0f : 0.0f);
@@ -1033,40 +1093,49 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
                 LogEvent("HUMAN_RESCUE_SMOKE bot=%d cls=%u dist=%.1f count=%u",
                          best_smoker, g_bot_cls[best_smoker], best_smoker_dist, g_human_mandown_smokes_thrown);
             } else if (g_human_mandown_smokes_thrown == 0u) {
-                // No smoke carrier inside 34m yet: pull 1 closest smoke carrier in 34..58m closer!
-                float best_pull_d2 = 58.0f * 58.0f;
-                for (uint32_t i = 0; i < bot_count; ++i) {
-                    if (!g_bot_alive[i] || g_bot_in_veh[i] || !g_bot_has_pos[i] ||
-                        g_bot_team[i] != human_team || g_is_rescue_medic[i] != 0) {
-                        continue;
+                // Pull up to 2 closest friendly smoke-carriers in (39m..95m] straight toward player!
+                for (int spass = 0; spass < 2; ++spass) {
+                    int best_p = -1;
+                    float best_pull_d2 = 95.0f * 95.0f;
+                    for (uint32_t i = 0; i < bot_count; ++i) {
+                        if (!g_bot_alive[i] || g_bot_in_veh[i] || !g_bot_has_pos[i] ||
+                            g_bot_team[i] != human_team || g_is_rescue_medic[i] != 0) {
+                            continue;
+                        }
+                        if (spass == 1 && static_cast<int>(i) == pull_smokers[0]) continue;
+                        float d2 = Dist2DSq(g_bot_pos[i], human_pos);
+                        if (d2 <= 39.0f * 39.0f || d2 >= best_pull_d2) continue;
+                        if (!BotHasSmokeGrenadeWithAmmo(bf1bot_base, i, g_bot_sol[i])) continue;
+                        best_pull_d2 = d2;
+                        best_p = static_cast<int>(i);
                     }
-                    float d2 = Dist2DSq(g_bot_pos[i], human_pos);
-                    if (d2 <= 34.0f * 34.0f || d2 >= best_pull_d2) continue;
-                    if (!BotHasSmokeGrenadeWithAmmo(bf1bot_base, i, g_bot_sol[i])) continue;
-                    best_pull_d2 = d2;
-                    pull_smoker_idx = static_cast<int>(i);
+                    if (best_p < 0) break;
+                    pull_smokers[pull_smoker_cnt++] = best_p;
                 }
             }
         }
 
-        // Pillar D: Protective Escort Cordon & Threat Elimination (up to 4 non-Medic friendly allies within 55m)
+        // Pillar D: Protective Escort Cordon & Threat Elimination (up to 4 non-Medic allies within 65m + pulled smokers)
         int guards[4] = {-1, -1, -1, -1};
+        uint8_t guard_is_pulled_smoker[4] = {};
         int guard_cnt = 0;
-        if (pull_smoker_idx >= 0) {
-            guards[guard_cnt++] = pull_smoker_idx;
-            g_is_rescue_guard[pull_smoker_idx] = 2;
+        for (int s = 0; s < pull_smoker_cnt && guard_cnt < 4; ++s) {
+            guards[guard_cnt] = pull_smokers[s];
+            guard_is_pulled_smoker[guard_cnt] = 1;
+            g_is_rescue_guard[pull_smokers[s]] = 2;
+            guard_cnt++;
         }
         for (int pass = 0; pass < 2 && guard_cnt < 4; ++pass) {
             while (guard_cnt < 4) {
                 int best_g = -1;
-                float best_d2 = 55.0f * 55.0f;
+                float best_d2 = 65.0f * 65.0f;
                 for (uint32_t i = 0; i < bot_count; ++i) {
                     if (!g_bot_alive[i] || g_bot_in_veh[i] || !g_bot_has_pos[i] ||
                         g_bot_team[i] != human_team || g_bot_cls[i] == 1 ||
                         g_is_rescue_medic[i] != 0 || g_is_rescue_guard[i] != 0) {
                         continue;
                     }
-                    if (pass == 0 && (g_bot_cls[i] != 0 && g_bot_cls[i] != 2)) continue; // Assault/Support first
+                    if (pass == 0 && (g_bot_cls[i] != 0 && g_bot_cls[i] != 2)) continue;
                     float d2 = Dist2DSq(g_bot_pos[i], human_pos);
                     if (d2 < best_d2) {
                         best_d2 = d2;
@@ -1078,19 +1147,24 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
                 g_is_rescue_guard[best_g] = 2;
             }
         }
+        int combat_slot = 0;
         for (int k = 0; k < guard_cnt; ++k) {
             int idx = guards[k];
+            if (guard_is_pulled_smoker[k]) {
+                // Sprint pulled smoke-carrier straight toward player to enter < 39m throw arc ASAP
+                g_is_rescue_guard[idx] = 2;
+                g_rescue_guard_pt[idx] = human_pos;
+                continue;
+            }
             if (threat_cnt > 0u) {
-                if (k < 2) {
-                    // Hunters: push to clear/suppress closest threatening enemies within 28m
+                if (combat_slot < 2) {
                     g_is_rescue_guard[idx] = 1;
                     g_rescue_guard_pt[idx] = ComputeDispersedSlot(
-                        threat_pos[static_cast<uint32_t>(k) % threat_cnt], static_cast<uint32_t>(idx), 12, 3.5f, 7.5f);
+                        threat_pos[static_cast<uint32_t>(combat_slot) % threat_cnt], static_cast<uint32_t>(idx), 12, 3.5f, 7.5f);
                 } else {
-                    // Close Shield: screen between nearest enemy and downed human at ~6.5m (+/- 35 deg)
                     g_is_rescue_guard[idx] = 2;
                     float base_ang = std::atan2(threat_pos[0].z - human_pos.z, threat_pos[0].x - human_pos.x);
-                    float ang = base_ang + ((k == 2) ? 0.61f : -0.61f);
+                    float ang = base_ang + ((combat_slot == 2) ? 0.61f : -0.61f);
                     g_rescue_guard_pt[idx] = Vec3{
                         human_pos.x + std::cos(ang) * 6.5f,
                         human_pos.y,
@@ -1098,15 +1172,15 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
                     };
                 }
             } else {
-                // No close threat: 360-degree security perimeter at ~7.5m
                 g_is_rescue_guard[idx] = 2;
-                float ang = static_cast<float>(k) * 1.570796f + 0.4f;
+                float ang = static_cast<float>(combat_slot) * 1.570796f + 0.4f;
                 g_rescue_guard_pt[idx] = Vec3{
                     human_pos.x + std::cos(ang) * 7.5f,
                     human_pos.y,
                     human_pos.z + std::sin(ang) * 7.5f
                 };
             }
+            combat_slot++;
         }
     }
 
@@ -1265,7 +1339,7 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
                     }
                 }
                 if (has_escape) {
-                    WriteBotTargetPos(bf1bot_base, i, escape_pt, true);
+                    WriteBotTargetPos(bf1bot_base, i, escape_pt, true, true);
                 }
             }
             continue;
@@ -1291,7 +1365,7 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
                         float dz = (gpos.z - g_bot_pos[i].z) / std::max(dist, 1.0f);
                         Vec3 mid{g_bot_pos[i].x + dx * step, g_bot_pos[i].y, g_bot_pos[i].z + dz * step};
                         Vec3 adv_pt = ComputeDispersedSlot(mid, i, 2, 4.0f, 10.0f);
-                        if (WriteBotTargetPos(bf1bot_base, i, adv_pt, true)) {
+                        if (WriteBotTargetPos(bf1bot_base, i, adv_pt, true, true)) {
                             g_s.unstuck_nudges += 1;
                             continue;
                         }
@@ -1302,27 +1376,40 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
             }
         }
 
-        // All-Out Human ManDown Rescue (runs BEFORE !has_valid_goal check so even goal_idx==-1 allies rescue!)
+        // All-Out Human ManDown Rescue (runs BEFORE !has_valid_goal check; clears path_cnt ONCE so A* routes to player!)
+        if (g_is_rescue_medic[i] == 0 && g_is_rescue_guard[i] == 0) {
+            g_rescue_path_set[i] = 0;
+        }
         if (g_is_rescue_medic[i] == 2) {
             continue; // Active/close reviver: let native bf1bot.dll steer Syringe revive undisturbed
         }
         if (g_is_rescue_medic[i] == 1) {
             if (search_started == 0 && has_pos && g_bot_throwing_smoke[i] == 0) {
                 Vec3 cur_rpos{};
+                int32_t cur_pcnt = 0;
                 SafeRead(nav + NAV_OFF_TPOS_X, cur_rpos.x);
                 SafeRead(nav + NAV_OFF_TPOS_Y, cur_rpos.y);
                 SafeRead(nav + NAV_OFF_TPOS_Z, cur_rpos.z);
+                SafeRead(nav + NAV_OFF_PATH_CNT_IDX, cur_pcnt);
                 float d2h = Dist2DSq(g_bot_pos[i], human_pos);
-                if (has_active_reviver && d2h <= 12.0f * 12.0f) {
-                    Vec3 hold_pt = ComputeDispersedSlot(human_pos, i, 11, 4.0f, 7.5f);
-                    WriteBotTargetPosIfChanged(bf1bot_base, i, cur_rpos, hold_pt, 3.0f, false);
-                } else if (now_tick >= g_last_medic_human_tick[i] + 24ULL) {
-                    if (WriteBotTargetPos(bf1bot_base, i, human_pos, true)) {
+                Vec3 desired_pt = (has_active_reviver && d2h <= 12.0f * 12.0f)
+                                  ? ComputeDispersedSlot(human_pos, i, 11, 4.0f, 7.5f)
+                                  : human_pos;
+                bool drifted = !std::isfinite(cur_rpos.x) || !std::isfinite(cur_rpos.z) ||
+                               (Dist2DSq(cur_rpos, desired_pt) > 4.5f * 4.5f);
+                bool need_replan = (g_rescue_path_set[i] == 0) || (cur_pcnt == 0) || drifted;
+                if (need_replan && (g_rescue_path_set[i] == 0 || now_tick >= g_last_medic_human_tick[i] + 15ULL)) {
+                    if (goal_idx < 0 && valid_list_cnt > 0) {
+                        int32_t fg = static_cast<int32_t>(valid_goals[0]);
+                        SafeWrite(nav + NAV_OFF_GOAL_IDX, fg);
+                    }
+                    if (WriteBotTargetPos(bf1bot_base, i, desired_pt, true, true)) {
+                        g_rescue_path_set[i] = 1;
                         g_last_medic_human_tick[i] = now_tick;
                         g_s.medic_human_rescues += 1;
                     }
                 }
-                if (d2h > 6.0f * 6.0f) {
+                if (d2h > 5.5f * 5.5f) {
                     g_push_until[i] = now_tick + 24ULL;
                 }
             }
@@ -1331,16 +1418,26 @@ void Emp_RunDirectorIfDue(uintptr_t bf1bot_base) {
         if (g_is_rescue_guard[i] != 0) {
             if (search_started == 0 && has_pos && g_bot_throwing_smoke[i] == 0) {
                 Vec3 cur_gpos{};
+                int32_t cur_pcnt = 0;
                 SafeRead(nav + NAV_OFF_TPOS_X, cur_gpos.x);
                 SafeRead(nav + NAV_OFF_TPOS_Y, cur_gpos.y);
                 SafeRead(nav + NAV_OFF_TPOS_Z, cur_gpos.z);
-                if (now_tick >= g_bot_last_guard_nav_tick[i] + 30ULL) {
-                    if (WriteBotTargetPosIfChanged(bf1bot_base, i, cur_gpos, g_rescue_guard_pt[i], 3.5f, true)) {
+                SafeRead(nav + NAV_OFF_PATH_CNT_IDX, cur_pcnt);
+                bool drifted = !std::isfinite(cur_gpos.x) || !std::isfinite(cur_gpos.z) ||
+                               (Dist2DSq(cur_gpos, g_rescue_guard_pt[i]) > 4.5f * 4.5f);
+                bool need_replan = (g_rescue_path_set[i] == 0) || (cur_pcnt == 0) || drifted;
+                if (need_replan && (g_rescue_path_set[i] == 0 || now_tick >= g_bot_last_guard_nav_tick[i] + 18ULL)) {
+                    if (goal_idx < 0 && valid_list_cnt > 0) {
+                        int32_t fg = static_cast<int32_t>(valid_goals[0]);
+                        SafeWrite(nav + NAV_OFF_GOAL_IDX, fg);
+                    }
+                    if (WriteBotTargetPos(bf1bot_base, i, g_rescue_guard_pt[i], true, true)) {
+                        g_rescue_path_set[i] = 1;
                         g_bot_last_guard_nav_tick[i] = now_tick;
                         g_s.human_rescue_guards += 1;
                     }
                 }
-                if (Dist2DSq(g_bot_pos[i], g_rescue_guard_pt[i]) > 10.0f * 10.0f) {
+                if (Dist2DSq(g_bot_pos[i], g_rescue_guard_pt[i]) > 8.0f * 8.0f) {
                     g_push_until[i] = now_tick + 21ULL;
                 }
             }
@@ -1807,6 +1904,12 @@ __declspec(dllexport) void __fastcall Emp_OnCombatMoveOverflow(
     uint8_t* raw = reinterpret_cast<uint8_t*>(move_out);
     float side_sign = (((now_tick + bot_idx * 7ULL) / 26ULL) & 1ULL) ? 1.0f : -1.0f;
 
+    // Rushing rescue Medic: keep pushing forward instead of stalling in mid/long-range side-strafing!
+    if (g_is_rescue_medic[bot_idx] == 1 && dist > 10.0f) {
+        if (move_out[0] < 0.70f) move_out[0] = 0.70f;
+        return;
+    }
+
     // Rescue Guards protecting downed human: NEVER backpedal!
     if (g_is_rescue_guard[bot_idx] != 0 && move_out[0] < 0.0f) {
         move_out[0] = 0.0f;
@@ -1948,12 +2051,23 @@ __declspec(dllexport) void __fastcall Emp_OnFinalBotMove(
         return;
     }
 
-    // Priority 0.5b: Active Rear-Idle Wakeup Sprint (when not firing)
-    if (dir_tick < g_push_until[bot_idx] && firing == 0) {
-        if (move_out[0] < 0.85f) move_out[0] = 0.85f;
-        raw[0x13] = 1;
-        g_still_move_ticks[bot_idx] = 0;
-        return;
+    // Priority 0.5b: Active Rear-Idle Wakeup / Rescue Rush Sprint
+    if (dir_tick < g_push_until[bot_idx]) {
+        if (g_is_rescue_medic[bot_idx] == 1) {
+            if (firing == 0) {
+                if (move_out[0] < 0.90f) move_out[0] = 0.90f;
+                raw[0x13] = 1;
+            } else {
+                if (move_out[0] < 0.65f) move_out[0] = 0.65f;
+            }
+            g_still_move_ticks[bot_idx] = 0;
+            return;
+        } else if (firing == 0) {
+            if (move_out[0] < 0.85f) move_out[0] = 0.85f;
+            raw[0x13] = 1;
+            g_still_move_ticks[bot_idx] = 0;
+            return;
+        }
     }
 
     bool under_fire = (dir_tick < g_under_fire_until[bot_idx]);
